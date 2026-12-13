@@ -1,121 +1,83 @@
 ---
 name: review-pr
-description: Reviews a pull request from a PR URL by directly fetching the URL content (no `gh` dependency) and verifies compliance with CONTRIBUTING.md. Use when the user asks for a PR review, to review changes before merge, or to check contribution guidelines.
+description: Reviews an RLinf pull request for correctness, design, and code reuse against RLinf's design patterns, runs the check of every area the PR touches (code, docs, install) through those skills and the reproduction when the host can, reports concise, deduplicated findings with evidence, and, when the user asks, posts them as one GitHub review. Use when the user asks to review a PR, check a PR before merge, or post review comments.
 ---
 
-# Review PR (From PR URL)
+# Review a PR
 
-Reviews the changes in a specific GitHub pull request. **The primary focus is code correctness and design-pattern consistency with the existing codebase.** PR formatting, commit conventions, and user-facing documentation are checked but should not dominate the review. See [CONTRIBUTING.md](../../../CONTRIBUTING.md) for the contribution rules referenced below.
+Produce one concise, deduplicated review matching `lint_review.py template` plus `### Inline comments` and `## Check summary` (not posted). Never edit or push the PR branch; post to GitHub only when the user asks ([posting.md](posting.md)).
 
-## 1. Input: PR URL
+Area checks live in [code](../code/SKILL.md), [docs](../docs/SKILL.md), and [install](../install/SKILL.md). Read [code/patterns.md](../code/patterns.md) and [reference.md](reference.md) before step 3.
 
-Require a PR URL (for example: `https://github.com/RLinf/RLinf/pull/123`).
+## 1. Set up
 
-## 2. Fetch PR data and the main branch
+Cross-reference against `main` of `github.com/RLinf/RLinf`, never the local working tree:
 
-Fetch PR details directly from the URL:
+```bash
+N=<PR number>
+REMOTE=$(git remote -v | awk '/github\.com[:\/]RLinf\/RLinf(\.git)? \(fetch\)/ {print $1; exit}')
+git fetch "$REMOTE" main "pull/$N/head:pr-$N"
+BASE="$REMOTE/main"; PR_HEAD="pr-$N"
+SKILLS="$(git rev-parse --show-toplevel)/.agents/skills"
 
-- Open/fetch the PR page itself for title, description, and metadata.
-- Fetch unified diff via URL forms:
-  - `<PR_URL>.diff` (preferred)
-  - `<PR_URL>.patch` (fallback)
-- If needed, fetch related pages directly from URL for comments/checks.
+gh pr view "$N" --repo RLinf/RLinf --json title,body,author,headRefOid,commits,files
+gh pr checks "$N" --repo RLinf/RLinf
+git log --oneline "$BASE..$PR_HEAD"
+git diff --stat "$BASE...$PR_HEAD"
+gh api "repos/RLinf/RLinf/pulls/$N/comments" --paginate
+```
 
-**All cross-references must be against `origin/main`, not the local working tree.** The current checkout may be on an unrelated branch or contain WIP changes; Glob/Grep over the working tree does not show the upstream state. Before any cross-reference lookup:
+Check out `$PR_HEAD` in a separate git worktree for area checks and verification. Without `gh`, read `<PR URL>.diff` and files on `github.com/RLinf/RLinf/blob/main/<path>`.
 
-- Run `git fetch origin main` to refresh.
-- Read files via `git show origin/main:<path>` (or browse `https://github.com/RLinf/RLinf/blob/main/<path>`).
-- Use `git log origin/main..<pr-head>` to scope what the PR actually adds.
-- Never treat Glob/Grep results over the working tree as "current state of the project" — they reflect whatever branch is checked out, not main.
+## 2. Harness-free design & taste pass first (0 subagents)
 
-If the PR page is private and URL fetch is blocked, report that access is unavailable and ask the user to provide exported diff/details.
+Before running `preflight.py` or `route.py check`—so no script output or blind spot anchors your judgment—read the PR goal, diff stat, closest current `main` siblings (`git log "$BASE" -- <dir>`), and raw changed files directly against RLinf's design bar:
 
-## 3. Review priorities
+- **Code** (when product `.py` files change; skip long unit-test files during design review): judge first-principles against `AGENTS.md` and [code/patterns.md](../code/patterns.md)—OOP encapsulation and single ownership (no mutable globals or procedural function soups outside `utils/`), generalization over feature/model/env `if/elif` chains, naming, containment, and boundary-only validation.
+- **Install & tooling** (when `requirements/`, `docker/`, `toolkits/`, `ray_utils/`, `.github/`, or `tests/e2e_tests/` change): judge against [install/SKILL.md § Conventions](../install/SKILL.md#conventions)—component-agnostic `install.sh` and shared helpers, one-file-per-component requirements, clean CLI/script ergonomics, minimal CI/Docker glue.
+- **Docs & IA** (when `docs/` or `README*.md` change): read newly added or architecture/index pages plus 3–5 representative modified pages (never read hundreds of mechanical bulk-edit pages one by one—leave bulk consistency to `route.py check` and one-shot scripts in step 4). Judge audience clarity, sidebar/sibling fit, plain EN and native ZH prose, and concise copy-pasteable commands against [docs/SKILL.md](../docs/SKILL.md).
 
-Findings are ordered by severity. Categories are listed in priority order — most of the review should be on (a) and (b); (c)–(e) are checked but should not pad the output.
+Write down your design and taste findings before proceeding so step 3 stays unanchored.
 
-### (a) Correctness, bugs, and edge cases — primary
+## 3. Run automated checks, live reproduction, and CI audit
 
-For every changed function, branch, and config path, look for:
+In the PR worktree, run the preflight contract graph, area checks, PR linter, and live CI status check in one turn (for Round 2+ re-reviews, pass `--base "$BASE" --since <last_reviewed_sha>` to `preflight.py` so merged upstream commits stay excluded):
 
-- **Logic bugs**: off-by-one, inverted conditions, wrong operator/default, swapped args, mutated shared state, missing await/sync.
-- **Edge cases**: empty/None/NaN, single-element batches, zero-size tensors, world-size=1, first/last iter, eval-only paths, resume-from-checkpoint, multi-node vs single-node paths.
-- **Concurrency / distributed**: collectives that must run on every rank, device placement, non-deterministic ordering across workers, blocking calls in async paths, races on Ray actors / channels.
-- **Resource & lifecycle**: GPU memory leaks (uncleared tensors, missing `enable_offload`), file handles, Ray actor lifetime, missed cleanup on exceptions, double-init.
-- **Numerical**: dtype mismatches (fp16/bf16/fp32), in-place ops on grad-required tensors, unsafe casts, accumulator precision, loss-mask correctness.
-- **Error handling**: silent `except`, exceptions on hot paths, missing input validation at boundaries; conversely, *over*-validation of internally-trusted state.
-- **Refactor regressions**: read both the `origin/main` version and the new version side-by-side; partial refactors often change semantics by accident.
+```bash
+python3 "$SKILLS/review-pr/preflight.py" --base "$BASE"
+python3 "$SKILLS/route.py" list --base "$BASE"
+python3 "$SKILLS/route.py" check --base "$BASE"
+python3 "$SKILLS/create-pr/lint_pr.py" lint --pr "$N"
+```
 
-Cite file:line in the diff and the matching `origin/main:file:line` when relevant.
+Review unrouted files directly, follow each routed area's `SKILL.md § Check` judgment list, and report any script that could not run in `Check summary`.
 
-### (b) Design and pattern consistency vs `origin/main` — primary
+**Always run live tests, reproduction, and CI-log audit (never skip because subagents = 0):**
+1. **CI failures**: check `gh pr checks "$N" --repo RLinf/RLinf` at start and again before finalizing. Whenever any check fails, fetch its exact job log (`gh api --allow-escape-sequences repos/RLinf/RLinf/actions/jobs/<job_id>/logs`) and diagnose whether it is a real PR bug or host flake.
+2. **Real tests & live reproduction**: check free host hardware (`nvidia-smi`, `ray status`) and preinstalled venvs/assets. Run unit tests matching CI layout (e.g., with `<repo>/.venv` present and from outside repo root when testing CLI/paths), and whenever user-facing workflows, CLI, models, envs, or metrics change and the host has free GPUs/assets, **actually run the shortest real end-to-end command from the PR's docs** (recording setup, first failure, every intervention, and functional vs. metric result). Run this directly in the lead (0 extra subagents) by default; spawn a lighter Fresh-User subagent (no `rlinf/` or `tests/`) only when strict docs-only isolation is needed.
 
-The PR must match how RLinf already does things. Mismatches are usually defects from writing in isolation, not style nits.
+**Minimize subagents (reuse one KV cache).** Default to **0 subagents**: the lead reviewer completes steps 2–6 directly in one context window so files and rules are read once instead of cold-started across multiple agents. On **Round 2+ re-reviews**, scope file reads to the delta since `<last_reviewed_sha>` plus verification of prior open threads. Spawn a fresh read-only subagent (**at most 1–2 total, never a fork, capped at ~12 turns with batched parallel reads**) only for a **Blind Correctness Pass** on large Round-1 PRs (`blind_pass_required=True` and >500 changed product lines; keep main model, pass only `preflight.py` + `$BASE...$PR_HEAD` + [reference.md](reference.md) with no PR narrative or prior comments) or a strict docs-only **Fresh-User Reproduction** (lighter model).
 
-- **Find the closest sibling in `origin/main`** — comparable model under `rlinf/models/embodiment/`, env under `rlinf/envs/`, runner under `rlinf/runners/`, worker under `rlinf/workers/`, advantage/loss/reward under `rlinf/algorithms/`. Compare structure, naming, registration, base-class usage, and config wiring.
-- **Registry wiring**: new advantage/loss/reward must use `register_advantage` / `register_policy_loss` / `register_reward`; new model/env must extend `SupportedModel` / `SupportedEnvType` and update `get_env_cls()` and `validate_cfg`. Flag ad-hoc bypasses.
-- **Worker conventions**: subclass `Worker`, implement `initialize`, use `self.log_info` / `log_warning` / `log_error` (not `print` or stdlib `logging`), launch via `create_group(...).launch(...)`.
-- **Base class / interface**: embodied policies must inherit `BasePolicy` and implement the documented forwards (`default_forward`, `predict_action_batch`, plus algorithm-specific). Flag re-implementations of base behavior.
-- **Config layout**: new YAML must be copied from a sibling in `examples/` and follow the same key hierarchy; no calculations or dynamic values in YAML; fields read-only in code.
-- **Reuse vs duplication**: if the change reimplements a helper that already exists in `rlinf/utils/` (placement, checkpoint, distributed, data-iter, logging), point to the existing helper with file:line.
-- **Simplicity**: prefer the approach the codebase already uses; flag clumsy / over-engineered alternatives with a concrete simpler suggestion.
-- **No hardcoded paths/hacks**: machine-specific paths, sleep-based sync, monkey-patches → propose a config/env-driven version.
+## 4. Audit through five core invariants
 
-### (c) Code ↔ docs consistency — required when code OR docs change
+Do not review only changed hunks line by line. Apply these five invariants across code, tests, workflows, install, and docs using the domain lenses in [reference.md](reference.md):
 
-Both directions matter, and EN/ZH parity must be checked explicitly:
+1. **Contract & consumer graph (beyond the diff)**: List every contract the PR creates, renames, or replaces (API, CLI command, env var, config key, workflow trigger/command, doc title/prerequisite). `git grep` the **entire repository** (`rlinf/`, `tests/`, `.github/`, `.agents/`, `docs/`) at `$PR_HEAD` for **both old and new tokens** to catch broken untouched consumers, stale checkers/linters, dangling YAML keys, leftover old prose/sidebar labels, and dead or test-only product symbols/compat shims.
+2. **Symmetry & default-behavior preservation**: Diff every parallel entry point, sibling script/workflow, backend, EN/ZH doc pair, and `main` sibling side by side (`git show "$BASE:<path>"`, labeling `main`-derived findings as main-branch cross-checks). Trace the **unchanged default mode** end to end against `main`—verify that new opt-in features do not silently change default failover latency, spawn background threads, add infinite retries, or break startup ordering when left at defaults. Every divergence or omission must be intentional.
+3. **Hostile environment, multi-platform & failure falsification**: Identify every implicit assumption about host/container state (system Python with pre-installed packages, CPU-only/`NO_ACCEL`, non-NVIDIA runners like Ascend/MUSA/ROCm that lack CUDA or `ProcessGroupNCCL`, different CWD/checkout, fresh machine with zero tools, Ray without dashboard), external event payloads (GitHub release `tag_name`/`prerelease`, HTTP/PyPI status codes), lifecycle/teardown ordering, unbounded waits (`ray.get` without timeout, `while True` loops, locks held across blocking IPC), concurrency/signals, or boundary inputs—then invert each assumption to construct a concrete breaking case.
+4. **Programmatic whole-repo claim audit**: For any universal claim or migration ("every recipe is self-contained", "all scripts migrated", "behavior-preserving"), write a short script checking **every** matching file or symbol—never sample 2–3 examples.
+5. **Non-vacuous automated checks**: Never accept an exit-0 / `no findings` area check blindly when a PR alters the command, workflow, or doc syntax that checker parses; verify the checker actually matched the changed files or jobs.
 
-- **If this PR changes documentation**, follow the [docs-check skill](../docs-check/SKILL.md) to drive this review: it cross-checks docs against code and against each other (commands, config keys, paths, model/env names) and enforces EN↔ZH parity.
-- **Docs → code**: every config key, CLI flag, env var, file path, function/class name, and supported model/env name mentioned in changed docs must exist in `origin/main` + this PR. Verify with `git show origin/main:rlinf/...`. Stale references = finding.
-- **Code → docs**: when this PR adds, removes, or renames a public-facing config key, model, env, runner, script, env var, or supported feature, the corresponding doc page **must be updated in the same PR**. If missing, list the exact doc files (EN and ZH) that need edits.
-- **Example-config model paths ↔ docs**: for changed example configs under `examples/embodiment/config/*.yaml`, every model-weight path field (`model_path`, `lora_path`, `backbone_model_path`, `wan_wm_hf_ckpt_path`) must satisfy all three:
-  1. **Form**: it is `/path/to/<repo-name>` where the trailing path component equals the repo in its `# https://huggingface.co/<org>/<repo>` comment (the docs convention is `hf download <org>/<repo> --local-dir <repo>`, so basename == repo name). Flag stale/placeholder basenames (`RLinf-Pi0-SFT`, `model`, `openpi`, …) and a missing leading slash.
-  2. **Exists**: each distinct referenced repo resolves on Hugging Face — `curl -sL -o /dev/null -w '%{http_code}' https://huggingface.co/api/models/<org>/<repo>` returns `200` (use `/api/datasets/` for datasets). Flag 401/404. Also flag *redirecting* names: if the API's returned `id` differs from the requested name, the repo was renamed — point at the canonical `id` (a `200` via redirect is still a stale reference).
-  3. **Matches the docs' per-variant model**: the repo equals the one the corresponding env recipe page prescribes for that exact environment + task suite + model family — not just any existing repo. Cross-check the recipe doc's model table/download block (e.g. LIBERO spatial/object/goal + π₀ → `RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT`, LIBERO-10/Long + π₀ → `RLinf-Pi0-LIBERO-Long-SFT`, any LIBERO suite + π₀.₅ → `RLinf-Pi05-LIBERO-SFT`, GR00T N1.5 per-suite `RLinf-Gr00t-SFT-{Spatial,Object,Goal,10}`). Watch for base-vs-adapter mixups (`model_path` = full base model, `lora_path` = LoRA adapter) and casing drift vs the doc/canonical name. Intentional user-supplied placeholders (e.g. DAgger `student_model`/`expert_model`, "any pi05 checkpoint") are not findings — confirm against the recipe page before flagging.
-- **EN ↔ ZH parity** (do this explicitly, even when only one language was touched): paired pages under `docs/source-en/` and `docs/source-zh/` must agree on setup commands, paths, env vars, config keys, supported models/envs/algorithms, capability claims, reported numbers (metrics, table values, dataset sizes, trial counts), and section structure/order. If only one side is updated, name the matching file that also needs the change.
-- **Sibling style**: cross-check with sibling pages in the same area (e.g. `opensora.rst`) for section naming/order, code-block conventions, table/link style.
-- Each docs finding must include a concrete suggested wording / structure fix and exact file references.
+## 5. Skeptical verification, deduplication, and classification
 
-### (d) Tests and CI integration
+Treat every candidate finding from steps 2–4 as a false positive by default until proven. Run cheap CPU probes in the PR worktree (`hydra.compose`, `validate_cfg`, imports, focused tests, `git grep`) instead of guessing, inspect installed third-party library source, and drop any candidate below **80/100 confidence** (or lacking a concrete path/evidence; keep `unresolved` only when hardware/assets prevent local verification).
 
-- **User-facing changes** must have **tests** (unit or e2e). Reviewer must be able to validate reproducibility.
-- **If this PR changes the install script** (`requirements/install.sh`, `requirements/embodied/`, or `docker/Dockerfile`), follow the [install-check skill](../install-check/SKILL.md) to review the changes: reuse of common utilities, system deps kept in `sys_deps.sh`, pinned/forked git deps, no ad-hoc `pyproject.toml`/core-dep hacks, and a matching Dockerfile build stage for every new model/env.
-- **Dependencies / CI**: new env/model needs install-script update, Docker stage, and CI/e2e coverage — cross-check with the [add-install-docker-ci-e2e skill](../add-install-docker-ci-e2e/SKILL.md).
-- New CI-relevant YAML must be referenced in the e2e test matrix.
-- Large/new dependencies (docker, models, datasets) → maintainer ping noted.
+- **Status**: `confirmed` (proven by a run or complete line-cited trace on `$PR_HEAD`), `unresolved` (needs hardware, assets, or author intent—state what settles it), or `dismissed` (drop silently).
+- **Dedup & severity**: Merge findings sharing one root cause into a single item listing affected locations. Assign severity strictly per [README.md § Findings](../README.md#findings); `critical` requires a concrete failure path (wrong result, crash, deadlock, data loss, broken backend, failed docs build, or uncompletable workflow).
+- **Categories** (ordered within each severity): `correctness` (bugs, boundaries, lifecycle/concurrency, regressions), `design` (architecture, containment, install layout, scope/dead code, config), `reuse` (duplicated logic + `main:<path>:<line>` helper), `tests` (coverage, mocks, CI/install/Docker checks), `docs` (accuracy, parity, usability, prerequisites, assets), `docs-style` (prose, markup, structure, readability), `style` (lint, headers, commits, PR metadata). Map area-script hits accordingly (`install/{containment,req-layout,dispatch}` → `design`; `install/{helper-reuse,clone}` → `reuse`; other `install/*` & `code/{ci-filter,test-layout}` → `tests`; `code/{pre-commit,init,license}` & `lint_pr` → `style`; `docs/*` accuracy/parity → `docs`, prose/structure/markup → `docs-style`).
 
-### (e) Style, commit & PR metadata — secondary
+## 6. Report and post
 
-Mention only if there are real issues; do not pad the review.
+Run `python3 "$SKILLS/review-pr/lint_review.py" template` for the exact main-comment skeleton (verdict + 2-bullet reproduction under ~300 chars each + Findings table + `#### F<n>` sections **only** for `Posted = here` findings). Print `inline` findings once under `### Inline comments` (each with `path:line`, `**F<n> · <severity> · <category>: <title>**`, 1–3 sentence problem, `Suggested fix:`, and one-line `Evidence:`), followed by a two-bullet `## Check summary (not posted)` (`Checks:` and `Context:`). Omit dismissed lists, restated PR summaries, and passing-file tables. If nothing survives, write `No findings.` and one line on what was checked.
 
-- Google Python Style; passes `pre-commit run --all-files`.
-- Public classes/methods have Google-style docstrings; type hints on parameters; return type when not deducible.
-- Assertions/exceptions have meaningful messages (no empty or `xxx != yyy` restatements).
-- `logging` / `self.log_*` not `print`.
-- **License header (newly-added files)**: every file *added* by this PR must carry the standard RLinf header (`# Copyright <YEAR> The RLinf Authors.`), and `<YEAR>` must equal the current calendar year. Determine the current year (e.g. `date +%Y`), list added files with `git diff --name-status origin/main...<pr-head>` (status `A`), and flag any new file whose header is missing or whose copyright year is not the current year. Files vendored from third parties keep their upstream copyright line — apply this only to the RLinf Authors header.
-- Every commit `Signed-off-by`; messages follow Conventional Commits `<type>(<scope>): <description>`.
-- PR title in Conventional Commits format; PR Description and Checklist sections filled; testing results if performance/stability is affected.
-
-## 4. Explain the PR first
-
-Before listing issues, start with a brief explanation of the PR:
-
-- What problem it tries to solve.
-- Main change categories (e.g., packaging, docs, CI, refactor).
-- Potential impact/risk areas.
-
-Keep this concise (3-6 bullets), then move to findings.
-
-## 5. Output format
-
-- Open with the PR URL and the brief explanation from section 4.
-- List **findings**, ordered by severity (highest first), as bullets:
-  - `Severity` + `Area/File`: issue summary
-  - `Suggested fix`: concrete action
-  - `Reference`: file:line in the diff, plus `origin/main:file:line` when the finding came from a main-branch cross-check
-- The bulk of findings should be from categories (a) and (b). If you find none in those categories, say so explicitly — do not fabricate.
-- Group docs (c) findings together; tests/CI (d) together; style/PR-metadata (e) at the end.
-- Explicitly label findings discovered via **main-branch cross-check** (not only direct diff lines).
-- Do not include findings that simply restate that the PR description is well-formed; only flag *problems*.
-
-For a concise checklist, see [reference.md](reference.md).
+Stop here unless the user asks to post, update, or reply on GitHub; when asked, follow [posting.md](posting.md) and run `lint_review.py lint` before posting. Approve only when explicitly asked. When editing this skill, validate and score against [golden_bugs.json](golden_bugs.json) with `eval_review.py`.

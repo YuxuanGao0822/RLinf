@@ -138,6 +138,7 @@ class AgentLightningRLinfRunner(ReasoningRunner):
             if (
                 self.cfg.actor.training_backend == "megatron"
                 and self.cfg.actor.megatron.use_hf_ckpt
+                and not getattr(self.cfg.actor.megatron, "mbridge", False)
             ):
                 from rlinf.utils.ckpt_convertor.megatron_convertor.convert_hf_to_mg import (
                     convert_hf_to_mg,
@@ -198,7 +199,7 @@ class AgentLightningRLinfRunner(ReasoningRunner):
                         )
                     )
 
-                    if not self.is_pipeline:
+                    if self.component_placement.is_collocated:
                         agent_metrics = rollout_handle.wait()[0]
                         offload_handles = []
                         if self.use_pre_process_policy:
@@ -217,7 +218,7 @@ class AgentLightningRLinfRunner(ReasoningRunner):
                         infer_handle = None
                         inference_channel = self.rollout_channel
 
-                    if self.is_pipeline:
+                    if not self.component_placement.is_collocated:
                         agent_metrics = rollout_handle.wait()[0]
                     actor_handle: Handle = self.actor.run_training(
                         input_channel=inference_channel,

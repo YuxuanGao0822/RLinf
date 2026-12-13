@@ -23,6 +23,7 @@ import io
 import os
 import pickle
 import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -31,6 +32,7 @@ import time
 import types
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -42,6 +44,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
+import rlinf.scheduler.hardware.accelerators.amd_gpu as amd_gpu
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nvidia_gpu
 import rlinf.utils.robosuite_compat as robosuite_compat
 from rlinf.envs.real import load_tasks
@@ -62,7 +65,8 @@ from rlinf.envs.real.wrappers.teleop.intervention import (  # noqa: E402
     TeleopSample,
 )
 from rlinf.envs.real.xsquare.base import Turtle2Env, Turtle2EnvConfig
-from rlinf.envs.sim.robotwin.seed_utils import partition_success_seeds
+from rlinf.envs.sim.robotwin import robotwin_env
+from rlinf.envs.utils import partition_success_seeds
 from rlinf.robotics import (
     DualFrankaConfig,
     FrankaConfig,
@@ -70,6 +74,8 @@ from rlinf.robotics import (
     SO101Config,
 )
 from rlinf.robotics.discovery import RobotDiscovery
+from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+from rlinf.scheduler.hardware.accelerators.amd_gpu import DRI_PRIME_ENV, AMDGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
     EGL_DEVICE_ID_ENV_VARS,
     NvidiaGPUManager,
@@ -119,7 +125,10 @@ def _assert_legacy_transition(env) -> None:
             "FrankaEnv",
             {"step_frequency": 10000.0},
         ),
+        ("rlinf.envs.real.lekiwi", "LeKiwiDriveEnv", {}),
         ("rlinf.envs.real.so101", "SO101ReachEnv", {}),
+        ("rlinf.envs.real.r2", "R2ReachEnv", {}),
+        ("rlinf.envs.real.ur5e", "URCollectionEnv", {}),
     ],
 )
 def test_a_hardware_free_env_repeats_with_a_seed(module_name, class_name, override):
@@ -164,6 +173,199 @@ def test_a_hardware_free_env_repeats_with_a_seed(module_name, class_name, overri
     assert not np.array_equal(observe(7), observe(8)), "a different seed must differ"
 
 
+def test_lekiwi_step_drives_for_one_period_then_stops():
+    """A step commands velocity for one period, then stops the wheels.
+
+    The stop-after-step contract is the dead-man's grip: a base whose
+    controller stops stepping must stop moving.
+    """
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.lekiwi import LeKiwiDriveEnv
+    from rlinf.robotics import LeKiwiConfig
+
+    with mocked_sdks() as made:
+        env = LeKiwiDriveEnv(
+            {
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 1000.0,
+                "camera_names": {"0": "front"},
+                "frame_size": [64, 48],
+            },
+            worker_info=None,
+            env_idx=0,
+            robot_info=_robot_info(
+                LeKiwiConfig(
+                    node_rank=None,
+                    serial_port="/dev/ttyACM0",
+                    camera_serials=["0"],
+                    camera_type="uvc",
+                )
+            ),
+        )
+        try:
+            observation, _ = env.reset()
+            # A named camera reports under its configured frame name.
+            assert set(observation["frames"]) == {"front"}
+            assert observation["frames"]["front"].shape == (48, 64, 3)
+            np.testing.assert_allclose(
+                observation["state"]["velocity"], np.zeros(3), atol=1e-6
+            )
+
+            observation, reward, terminated, truncated, _ = env.step(
+                np.array([0.1, 0.0, 0.0])
+            )
+            # The reward is nominal: a task, not the env, decides success.
+            assert reward == 0.0
+            assert not terminated and not truncated
+            np.testing.assert_allclose(
+                observation["state"]["velocity"], [0.1, 0.0, 0.0], atol=0.02
+            )
+
+            bus = made["lerobot.motors.feetech"].FeetechMotorsBus.instances[-1]
+            # The step's wheel commands, then the dead-man stop.
+            assert any(bus.commands[-2].values())
+            assert not any(bus.commands[-1].values())
+
+            # A command beyond the limits is clipped, never passed through.
+            observation, *_ = env.step(np.array([9.0, 9.0, 900.0]))
+            limits = np.array([0.5, 0.5, 90.0])
+            assert np.all(np.abs(observation["state"]["velocity"]) <= limits + 1e-6)
+        finally:
+            env.close()
+        assert not bus.is_connected
+
+
+@pytest.mark.parametrize("frame_size", [(32, 32), (64, 32), (32, 64)])
+def test_lekiwi_camera_keeps_object_proportions(monkeypatch, frame_size):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.lekiwi import LeKiwiDriveEnv
+    from rlinf.robotics import LeKiwiConfig
+
+    # A square centered in a 4:3 capture must stay square in every observation.
+    delivered = np.zeros((480, 640, 3), dtype=np.uint8)
+    delivered[180:300, 260:380] = 255
+    with mocked_sdks() as made:
+        capture = made["cv2"].VideoCapture
+        read = capture.read
+        requested_shapes = []
+
+        def read_pattern(device):
+            ok, requested = read(device)
+            requested_shapes.append(requested.shape)
+            return ok, delivered.copy()
+
+        monkeypatch.setattr(capture, "read", read_pattern)
+        env = LeKiwiDriveEnv(
+            {
+                "enable_camera_player": False,
+                "frame_size": frame_size,
+                "camera_names": {"0": "front"},
+            },
+            robot_info=_robot_info(
+                LeKiwiConfig(
+                    node_rank=None,
+                    serial_port="/dev/ttyACM0",
+                    camera_serials=["0"],
+                    camera_type="uvc",
+                )
+            ),
+        )
+        try:
+            observation, _ = env.reset()
+            assert requested_shapes and set(requested_shapes) == {(480, 640, 3)}
+            frame = observation["frames"]["front"]
+            assert frame.shape == (*frame_size[::-1], 3)
+            y, x = np.where(frame[:, :, 0] > 200)
+            assert x.size > 0
+            assert x.max() - x.min() == y.max() - y.min()
+        finally:
+            env.close()
+
+
+def test_lekiwi_registers_the_versioned_task():
+    from rlinf.envs.real import lekiwi
+
+    spec = gym.spec("LeKiwiDriveEnv-v1")
+    assert spec.version == 1
+    assert spec.entry_point == f"{lekiwi.__name__}:create_LeKiwiDriveEnv"
+
+
+def test_lekiwi_accepts_a_zero_camera_max_age():
+    """Zero is the synchronous mode: every step waits for a fresh frame."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.lekiwi import LeKiwiDriveEnv
+    from rlinf.robotics import LeKiwiConfig
+
+    robot_info = _robot_info(
+        LeKiwiConfig(
+            node_rank=None,
+            serial_port="/dev/ttyACM0",
+            camera_serials=["0"],
+            camera_type="uvc",
+        )
+    )
+    cfg = {
+        "is_dummy": False,
+        "enable_camera_player": False,
+        "camera_names": {"0": "front"},
+    }
+    with mocked_sdks():
+        env = LeKiwiDriveEnv(
+            {**cfg, "camera_max_age": 0.0},
+            worker_info=None,
+            env_idx=0,
+            robot_info=robot_info,
+        )
+        try:
+            assert env.config.camera_max_age == 0.0
+        finally:
+            env.close()
+
+        with pytest.raises(
+            ValueError, match="camera_max_age must be finite and nonnegative"
+        ):
+            LeKiwiDriveEnv(
+                {**cfg, "camera_max_age": -0.1},
+                worker_info=None,
+                env_idx=0,
+                robot_info=robot_info,
+            )
+
+
+def test_lekiwi_rejects_duplicate_frame_names():
+    """Two cameras mapped to one frame name would overwrite each other."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.lekiwi import LeKiwiDriveEnv
+    from rlinf.robotics import LeKiwiConfig
+
+    with mocked_sdks():
+        # The names are resolved while the robot is composed, before any
+        # connection opens.
+        with pytest.raises(ValueError, match="frame names must be unique"):
+            LeKiwiDriveEnv(
+                {
+                    "is_dummy": False,
+                    "enable_camera_player": False,
+                    "camera_names": {"0": "front", "1": "front"},
+                },
+                worker_info=None,
+                env_idx=0,
+                robot_info=_robot_info(
+                    LeKiwiConfig(
+                        node_rank=None,
+                        serial_port="/dev/ttyACM0",
+                        camera_serials=["0", "1"],
+                        camera_type="uvc",
+                    )
+                ),
+            )
+
+
 def test_a_franka_observation_comes_from_one_snapshot():
     """Every field a policy sees must describe the same instant.
 
@@ -193,7 +395,8 @@ def test_a_franka_observation_comes_from_one_snapshot():
 
 
 @pytest.mark.placement
-def test_franka_depth_reaches_the_observation_only_when_asked_for():
+@pytest.mark.parametrize("camera_type", ["realsense", "orbbec"])
+def test_franka_depth_reaches_the_observation_only_when_asked_for(camera_type):
     """A rig without a depth camera keeps the schema a policy already reads.
 
     Depth arrives as its own key rather than a fourth channel, so an existing
@@ -230,6 +433,7 @@ def test_franka_depth_reaches_the_observation_only_when_asked_for():
                         node_rank=0,
                         robot_ip="0.0.0.0",
                         camera_serials=[SERIAL],
+                        camera_type=camera_type,
                         disable_validate=True,
                     )
                 ),
@@ -566,6 +770,66 @@ def test_gim_arm_reopens_the_existing_camera_after_a_stall(monkeypatch):
 
     assert camera.reopens == 1
     assert frames["wrist_1"].shape == (4, 4, 3)
+
+
+def test_so101_camera_failure_uses_camera_retry_policy():
+    """Let BaseCamera own retries instead of keeping a second stale cache."""
+    from rlinf.envs.real.so101.base import SO101Env
+
+    env = SO101Env.__new__(SO101Env)
+    env.config = SimpleNamespace(camera_max_age=0.5)
+    env._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
+    env.observation_space = gym.spaces.Dict(
+        {
+            "frames": gym.spaces.Dict(
+                {"wrist_1": gym.spaces.Box(0, 255, shape=(4, 4, 3), dtype=np.uint8)}
+            )
+        }
+    )
+
+    class Camera:
+        name = "wrist_1"
+
+        def __init__(self):
+            self.calls = []
+
+        def get_frame(self, **kwargs):
+            self.calls.append(kwargs)
+            raise __import__("queue").Empty
+
+    camera = Camera()
+    env._cameras = [camera]
+
+    with pytest.raises(RuntimeError, match="camera_max_age=0.500s"):
+        env._get_camera_frames()
+    assert camera.calls == [{"timeout": 0.5, "attempts": 3, "max_age": 0.5}]
+
+
+def test_so101_close_keeps_robot_for_a_retry_after_cleanup_failure():
+    from rlinf.envs.real.so101.base import SO101Env
+
+    class Robot:
+        def __init__(self):
+            self.calls = 0
+
+        def disconnect(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("disconnect failed")
+
+    env = SO101Env.__new__(SO101Env)
+    env._closed = False
+    env._cameras = []
+    env.robot = Robot()
+
+    with pytest.raises(RuntimeError, match="disconnect failed"):
+        env.close()
+    assert env.robot is not None
+    assert not env._closed
+
+    env.close()
+    assert env.robot is None
+    assert env._closed
 
 
 def test_dual_franka_reads_depth_beside_each_frame():
@@ -1327,7 +1591,7 @@ def _keyboard_session(monkeypatch, queued):
     from rlinf.envs.real.wrappers.episode import session as session_module
 
     class FakeListener:
-        def __init__(self):
+        def __init__(self, device=None):
             self.batches = list(queued)
 
         def pop_pressed_keys(self):
@@ -1368,6 +1632,463 @@ def test_presses_queued_between_episodes_do_not_leak(monkeypatch):
 
     assert session.env.resets == 1
     assert list(session.presses()) == ["a"]  # The queued key was drained.
+
+
+def test_start_end_c_sets_success_so_collect_episode_can_flush(monkeypatch):
+    from rlinf.envs.real.wrappers.episode import session as session_module
+    from rlinf.envs.real.wrappers.episode.start_end import KeyboardStartEndWrapper
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [["a"], ["c"]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+
+    class Env(gym.Env):
+        def reset(self, seed=None, options=None):
+            return {}, {}
+
+        def step(self, action):
+            return {}, 0.0, False, False, {}
+
+    env = KeyboardStartEndWrapper(Env())
+    _, _, terminated, _, info = env.step(None)
+    assert info["keyboard_event"] == "start"
+    assert terminated is False
+    assert not info.get("success")
+
+    _, reward, terminated, _, info = env.step(None)
+    assert info["keyboard_event"] == "end_success"
+    assert info["success"] is True
+    assert reward == 1.0
+    assert terminated is True
+
+
+def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypatch):
+    from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
+    from rlinf.envs.real.wrappers.episode import session as session_module
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [[], ["a"], ["a"], ["a"], ["a"], ["c"]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    class Env(gym.Env):
+        def __init__(self):
+            self.actions = []
+
+        def reset(self, seed=None, options=None):
+            return {}, {}
+
+        def step(self, action):
+            self.actions.append(action)
+            return {}, 0.25, False, False, {}
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    env = SO101StartEndWrapper(Env())
+    env.DEBOUNCE_S = 0.0
+    env.reset()
+
+    _, _, terminated, _, info = env.step(np.zeros(1))
+    assert info["keyboard_event"] == "start"
+    assert not terminated
+
+    _, reward, terminated, _, info = env.step(np.zeros(1))
+    assert info["keyboard_event"] is None
+    assert not terminated
+    assert reward == 0.0
+    assert env._recording
+
+    env.ABORT_LOCKOUT_S = 0.0
+    _, reward, terminated, _, info = env.step(np.zeros(1))
+    assert info["keyboard_event"] == "abort"
+    assert terminated
+    assert reward == 0.0
+    assert info["pre_record"]
+    assert info["episode_discarded"] is True
+
+    _, reward, terminated, _, info = env.step(np.zeros(1))
+    assert info["keyboard_event"] == "start"
+    assert not terminated
+    _, reward, terminated, _, info = env.step(np.zeros(1))
+    assert info["keyboard_event"] == "end_success"
+    assert info["success"] is True
+    assert terminated
+    assert reward == 1.0
+    assert info["pre_record"] is False
+
+
+def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
+    from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
+    from rlinf.envs.real.wrappers.episode import session as session_module
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [[]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    class Device(TeleopDevice):
+        group = SimpleNamespace(devices=())
+
+        def context_from(self, env):
+            del env
+            return {}
+
+        def read(self, env, policy_action):
+            del env, policy_action
+            return TeleopSample(np.array([9.0]), active=True)
+
+        def get_hold_action(self, env, fallback_action=None):
+            del env, fallback_action
+            return np.array([7.0])
+
+    class Env(gym.Env):
+        def __init__(self):
+            self.actions = []
+
+        def reset(self, seed=None, options=None):
+            return {}, {}
+
+        def step(self, action):
+            self.actions.append(np.asarray(action).copy())
+            return {}, 0.0, False, False, {}
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    inner = Env()
+    wrapper = SO101StartEndWrapper(TeleopIntervention(inner, Device()))
+    wrapper.reset()
+    _, _, _, _, info = wrapper.step(np.array([1.0]))
+    np.testing.assert_array_equal(inner.actions, [[7.0]])
+    np.testing.assert_array_equal(info["intervene_action"], [7.0])
+    assert bool(info["intervene_flag"][0])
+
+
+def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
+    from rlinf.data.schema.embodied_types import LeRobotFrame
+    from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
+    from rlinf.envs.real.wrappers.episode import session as session_module
+
+    idle_action = np.array([0.2, -0.3, 0.4, 0.5, -0.6, 0.7])
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [[], ["a"], []]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    class Device(TeleopDevice):
+        group = SimpleNamespace(devices=())
+
+        def context_from(self, env):
+            del env
+            return {}
+
+        def read(self, env, policy_action):
+            del env, policy_action
+            return TeleopSample(
+                idle_action,
+                active=False,
+                apply_when_inactive=True,
+                info={"so101_idle_hold_action": idle_action},
+            )
+
+    class Env(gym.Env):
+        def __init__(self):
+            super().__init__()
+            self.actions = []
+
+        def reset(self, seed=None, options=None):
+            return {"states": np.zeros(6), "task_descriptions": "test"}, {}
+
+        def step(self, action):
+            self.actions.append(np.asarray(action).copy())
+            return (
+                {"states": np.zeros(6), "task_descriptions": "test"},
+                0.0,
+                False,
+                False,
+                {},
+            )
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    env = Env()
+    wrapper = SO101StartEndWrapper(TeleopIntervention(env, Device()))
+    wrapper.DEBOUNCE_S = 0.0
+    wrapper.reset()
+    wrapper.step(np.zeros(6))
+    wrapper.step(np.zeros(6))
+
+    obs, _, _, _, info = wrapper.step(np.zeros(6))
+
+    np.testing.assert_array_equal(env.actions[-1], idle_action)
+    np.testing.assert_array_equal(info["intervene_action"], idle_action)
+    assert bool(info["intervene_flag"][0])
+    frame = LeRobotFrame.from_step(
+        observation=obs,
+        action=np.zeros(6),
+        info=info,
+        segment_id=0,
+        action_dim=6,
+    )
+    assert frame is not None
+    np.testing.assert_array_equal(frame.action, idle_action.astype(np.float32))
+
+
+def _so101_random_reset_stack(monkeypatch):
+    from rlinf.envs.real.so101 import SO101ReachEnv
+    from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
+    from rlinf.envs.real.wrappers.episode import session as session_module
+    from rlinf.envs.real.wrappers.teleop.composed import ComposedTeleop
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [[]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    class Group:
+        parts = ()
+
+        def __init__(self):
+            self.devices = (self,)
+            self.targets = []
+
+        def prepare_reset(self, context):
+            self.targets.append(np.asarray(context["reset_joint_positions"]).copy())
+
+        def reset(self, context):
+            del context
+
+        def abort_reset(self, context):
+            del context
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    inner = SO101ReachEnv(
+        {
+            "is_dummy": True,
+            "target_joint_qpos": [0.0] * 5,
+            "reset_joint_qpos": [0.2] * 5,
+            "enable_random_reset": True,
+            "random_joint_noise": 0.1,
+        }
+    )
+    group = Group()
+    teleop = ComposedTeleop(group, {})
+    wrapper = SO101StartEndWrapper(TeleopIntervention(inner, teleop))
+    return inner, wrapper, teleop, group
+
+
+def test_so101_reset_builds_teleop_context_after_random_target(monkeypatch):
+    inner, wrapper, _, group = _so101_random_reset_stack(monkeypatch)
+    original_target = list(inner.config.reset_joint_qpos)
+
+    wrapper.reset(seed=3)
+    first_target = group.targets[-1]
+    expected = np.clip(
+        np.asarray(original_target) + np.random.default_rng(3).uniform(-0.1, 0.1, 5),
+        inner.config.joint_limit_low,
+        inner.config.joint_limit_high,
+    )
+    np.testing.assert_allclose(first_target, expected[None, :])
+    assert inner.config.reset_joint_qpos == original_target
+    assert inner.config.enable_random_reset is True
+
+    wrapper.reset(seed=4)
+    assert len(group.targets) == 2
+    assert not np.allclose(group.targets[0], group.targets[1])
+    assert inner.config.reset_joint_qpos == original_target
+
+    inner.reset(seed=5)
+    assert inner.config.reset_joint_qpos == original_target
+
+
+def test_so101_random_reset_restores_config_after_context_failure(monkeypatch):
+    inner, wrapper, teleop, group = _so101_random_reset_stack(monkeypatch)
+    original_target = list(inner.config.reset_joint_qpos)
+
+    def fail_context(env):
+        del env
+        raise RuntimeError("context unavailable")
+
+    monkeypatch.setattr(teleop, "context_from", fail_context)
+    with pytest.raises(RuntimeError, match="context unavailable"):
+        wrapper.reset(seed=3)
+
+    assert group.targets == []
+    assert inner.config.reset_joint_qpos == original_target
+    assert inner.config.enable_random_reset is True
+
+
+@pytest.mark.parametrize("wait_for_reset", [False, True])
+def test_eval_control_c_sets_success_so_collect_episode_can_flush(
+    monkeypatch, wait_for_reset
+):
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.envs.real.wrappers.episode import session as session_module
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [[], ["a"], ["c"], ["a"]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+
+    class Env(gym.Env):
+        config = SimpleNamespace(is_dummy=False)
+
+        def reset(self, seed=None, options=None):
+            return {}, {}
+
+        def step(self, action):
+            return {"pose": 1}, 0.0, False, False, {"intervene_action": action}
+
+    cfg = {"keyboard_reward_wrapper": "eval_control", "auto_reset": True}
+    if wait_for_reset:
+        cfg["wait_for_reset_after_outcome"] = True
+    env = build_stack(Env(), cfg)
+    env.reset()
+    obs, reward, terminated, _, info = env.step(0.75)
+    assert obs == {"pose": 1}
+    assert info["intervene_action"] == 0.75
+    assert info["eval_result"] == "success"
+    assert info["success"] is True
+    assert reward == 1.0
+    assert terminated is True
+    assert env.step(0.5)[-1]["eval_event"] == (None if wait_for_reset else "start")
+    assert env.step(0.5)[-1].get("intervene_action") == (
+        None if wait_for_reset else 0.5
+    )
+
+
+def test_eval_control_idle_wait_steps_so_pico_can_move(monkeypatch):
+    import numpy as np
+    from gymnasium import spaces
+
+    from rlinf.envs.real.wrappers.episode import session as session_module
+    from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
+
+    class FakeListener:
+        def __init__(self, device=None):
+            # drain() consumes the first batch; the wait loop then sees 'a'.
+            self.batches = [[], ["a"]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+
+    class Env(gym.Env):
+        def __init__(self):
+            self.action_space = spaces.Box(-1, 1, shape=(4,), dtype=np.float32)
+            self.steps = 0
+            self._num_steps = 0
+            self._success_hold_counter = 0
+
+        def reset(self, seed=None, options=None):
+            return {"pose": 0}, {}
+
+        def get_hold_action(self):
+            return np.zeros(self.action_space.shape, dtype=np.float32)
+
+        def step(self, action):
+            self.steps += 1
+            self._num_steps += 1
+            self._success_hold_counter += 1
+            return {"pose": self.steps}, 0.0, False, False, {}
+
+    env = KeyboardEvalControlWrapper(gym.Wrapper(Env()))
+    obs, _ = env.reset()
+    assert env.unwrapped.steps == 1
+    assert env.unwrapped._num_steps == 0
+    assert env.unwrapped._success_hold_counter == 0
+    assert obs["pose"] == 1
+    assert env._running is True
+
+
+def test_eval_control_idle_wait_does_not_step_zeros_without_a_hold(
+    monkeypatch,
+):
+    import numpy as np
+    from gymnasium import spaces
+
+    from rlinf.envs.real.wrappers.episode import session as session_module
+    from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [[], ["a"]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+
+    class Env(gym.Env):
+        def __init__(self):
+            self.action_space = spaces.Box(-1, 1, shape=(4,), dtype=np.float32)
+            self.steps = 0
+
+        def reset(self, seed=None, options=None):
+            return {"pose": 0}, {}
+
+        def step(self, action):
+            self.steps += 1
+            return {"pose": self.steps}, 0.0, False, False, {}
+
+    env = KeyboardEvalControlWrapper(Env())
+    obs, _ = env.reset()
+    assert env.env.steps == 0
+    assert obs["pose"] == 0
+    assert env._running is True
+
+
+def test_eval_control_idle_wait_sleeps_when_hold_raises(monkeypatch):
+    import numpy as np
+    from gymnasium import spaces
+
+    from rlinf.envs.real.wrappers.episode import session as session_module
+    from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
+
+    class FakeListener:
+        def __init__(self, device=None):
+            self.batches = [[], ["a"]]
+
+        def pop_pressed_keys(self):
+            return self.batches.pop(0) if self.batches else []
+
+    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+
+    class Env(gym.Env):
+        def __init__(self):
+            self.action_space = spaces.Box(-1, 1, shape=(4,), dtype=np.float32)
+            self.steps = 0
+
+        def reset(self, seed=None, options=None):
+            return {"pose": 0}, {}
+
+        def get_hold_action(self):
+            raise AttributeError("commands deltas, so it has no pose to hold")
+
+        def step(self, action):
+            self.steps += 1
+            return {"pose": self.steps}, 0.0, False, False, {}
+
+    env = KeyboardEvalControlWrapper(Env())
+    obs, _ = env.reset()
+    assert env.env.steps == 0
+    assert obs["pose"] == 0
+    assert env._running is True
 
 
 def test_every_keyboard_wrapper_shares_the_session(monkeypatch):
@@ -2425,6 +3146,17 @@ def test_so101_env_runs_a_whole_episode_against_a_faked_arm():
             env.close()
 
 
+def test_so101_task_description_comes_from_task_config():
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        env = _so101_env(task_description="pick up an object")
+        try:
+            assert env.task_description == "pick up an object"
+        finally:
+            env.close()
+
+
 @pytest.mark.placement
 def test_so101_env_keeps_its_action_in_radians_across_a_degree_driver():
     """The env speaks radians; only the driver may speak lerobot's units.
@@ -2509,6 +3241,15 @@ def test_so101_env_runs_without_hardware_when_dummy():
         env.step(np.zeros(6, dtype=np.float32))
     finally:
         env.close()
+
+
+def test_so101_reset_gripper_is_optional():
+    """An omitted reset gripper target leaves the current opening unchanged."""
+    from rlinf.envs.real.so101 import SO101ReachConfig
+
+    config = SO101ReachConfig(target_joint_qpos=[0.0] * 5)
+
+    assert config.reset_gripper_position is None
 
 
 def test_so101_reach_refuses_a_target_that_is_not_five_joints():
@@ -2912,6 +3653,224 @@ def test_piper_env_resizes_camera_frames_to_the_declared_shape():
             env.close()
 
 
+def _yam_env(**overrides):
+    """Build a dual YAM env against the faked i2rt and RealSense SDKs."""
+    from rlinf.envs.real.yam import DualYamJointEnv
+    from rlinf.robotics import DualYamConfig
+
+    settings = {
+        "joint_limit_min": [[-2.61799, 0.0, 0.0, -1.69297, -1.5708, -2.0944]] * 2,
+        "joint_limit_max": [[3.14159, 3.66519, 3.14159, 1.5708, 1.5708, 2.0944]] * 2,
+        "max_joint_delta": 0.05,
+        # Do not pace the test at the real 30 Hz control rate.
+        "step_frequency": 1000.0,
+        # The fake cameras capture 64x48.
+        "image_height": 48,
+        "image_width": 64,
+        "manual_episode_control_only": True,
+    }
+    settings.update(overrides)
+    hardware = DualYamConfig(
+        node_rank=0,
+        left_can_channel="can0",
+        right_can_channel="can1",
+        camera_serials=["MOCK0001", "MOCK0002", "MOCK0003"],
+        disable_validate=True,
+    )
+    return DualYamJointEnv(settings, robot_info=_robot_info(hardware))
+
+
+@pytest.mark.placement
+def test_yam_env_holds_each_command_to_a_step_per_tick():
+    """A far target moves one step a tick; a non-finite one holds both arms."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        env = _yam_env()
+        try:
+            observation, _ = env.reset()
+            assert observation["state"]["joint_position"].shape == (14,)
+            assert set(observation["frames"]) == {"top_rgb", "left_rgb", "right_rgb"}
+
+            target = np.zeros(14, dtype=np.float32)
+            target[[0, 7]] = 0.5
+            target[[6, 13]] = 1.5
+            observation, _, _, _, info = env.step(target)
+            state = observation["state"]["joint_position"]
+            assert info["action_clipped"]
+            assert state[[0, 7]] == pytest.approx([0.05, 0.05])
+            assert state[[6, 13]] == pytest.approx([1.0, 1.0])
+
+            target[2] = np.nan
+            observation, _, _, _, info = env.step(target)
+            assert info["action_rejected"] == "non_finite_action"
+            assert observation["state"]["joint_position"] == pytest.approx(state)
+        finally:
+            env.close()
+
+
+@pytest.mark.placement
+def test_yam_env_lets_a_joint_past_its_limit_move_back_but_not_further():
+    """A joint read past a task limit is not locked out of every command.
+
+    The fake arm rests at zero, so a J2 lower limit of 0.05 starts it outside.
+    """
+    from robot_mocks import mocked_sdks
+
+    lower = [[-2.61799, 0.05, 0.0, -1.69297, -1.5708, -2.0944]] * 2
+    with mocked_sdks():
+        env = _yam_env(joint_limit_min=lower)
+        try:
+            env.reset()
+            target = np.zeros(14, dtype=np.float32)
+            target[[1, 8]] = -0.5
+            observation, _, _, _, info = env.step(target)
+            assert info["action_rejected"] is None
+            assert observation["state"]["joint_position"][[1, 8]] == pytest.approx(
+                [0.0, 0.0]
+            )
+
+            target[[1, 8]] = 0.5
+            observation, *_ = env.step(target)
+            assert observation["state"]["joint_position"][[1, 8]] == pytest.approx(
+                [0.05, 0.05]
+            )
+        finally:
+            env.close()
+
+
+@pytest.mark.placement
+@pytest.mark.parametrize("broken_side", ["left", "right"])
+def test_a_dropped_pico_holds_both_yam_arms_until_both_grips_release(broken_side):
+    """Either controller dropping out holds both arms, even the one still valid.
+
+    Neither arm drives again until both grips have been let go together.
+    """
+    import time
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.arms import FreeToolKinematics
+    from robot_mocks.teleop import pico_packet
+
+    with mocked_sdks():
+        from rlinf.envs.real.wrappers import build_stack
+        from rlinf.robotics.parts.transports import pico as transport
+
+        zmq = transport.zmq
+        base = _yam_env()
+        base.arm_kinematics = lambda side: FreeToolKinematics()
+        env = build_stack(
+            base,
+            {
+                "teleop": [{"pico": {"drives": "left"}}, {"pico": {"drives": "right"}}],
+                "no_gripper": False,
+                "pico": {"zmq_addr": "tcp://x:1"},
+                "yam_episode": {"wait_for_record_button": False},
+            },
+        )
+
+        def tick(frame):
+            zmq.frame = frame
+            time.sleep(0.05)
+            return env.step(np.zeros(14, dtype=np.float32))[-1]
+
+        held = {"grip": 1.0}
+        broken = {"orientation": [0.0, 0.0, 0.0, 0.0]}
+        healthy_side = "right" if broken_side == "left" else "left"
+        moved = {**held, "position": [0.0, 0.0, -0.1]}
+        try:
+            zmq.frame = pico_packet()
+            env.reset()
+            assert tick(pico_packet())["pico_fault"] is None
+            assert tick(pico_packet(**{healthy_side: held}))[healthy_side]
+
+            measured = base.get_joint_positions().copy()
+            info = tick(
+                pico_packet(
+                    {"X": True, "A": True},
+                    **{broken_side: broken, healthy_side: moved},
+                )
+            )
+            assert info["pico_fault"]
+            assert not info[healthy_side]
+            assert np.allclose(info["accepted_action"], measured)
+
+            info = tick(pico_packet(**{broken_side: broken, healthy_side: moved}))
+            assert not info[healthy_side]
+            assert np.allclose(info["accepted_action"], measured)
+
+            info = tick(pico_packet(**{healthy_side: moved}))
+            assert info["pico_fault"] is not None and not info[healthy_side]
+
+            assert tick(pico_packet())["pico_fault"] is None
+            assert tick(pico_packet(**{healthy_side: held}))[healthy_side]
+        finally:
+            env.close()
+
+
+@pytest.mark.placement
+@pytest.mark.parametrize("left_slow", [False, True])
+def test_yam_pico_checks_successful_targets_after_both_ik_solves(left_slow):
+    import time
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.arms import FreeToolKinematics
+    from robot_mocks.teleop import pico_packet
+
+    class SlowKinematics(FreeToolKinematics):
+        max_solve_s = 0.03
+        slow = False
+
+        def solve(self, target, seed, gripper):
+            if self.slow:
+                time.sleep(0.15)
+            return super().solve(target, seed, gripper)
+
+    with mocked_sdks():
+        from rlinf.envs.real.wrappers import build_stack
+        from rlinf.robotics.parts.transports import pico as transport
+
+        solvers = {side: SlowKinematics() for side in ("left", "right")}
+        base = _yam_env()
+        base.arm_kinematics = lambda side: solvers[side]
+        env = build_stack(
+            base,
+            {
+                "teleop": [{"pico": {"drives": "left"}}, {"pico": {"drives": "right"}}],
+                "no_gripper": False,
+                "pico": {"zmq_addr": "tcp://x:1", "max_tick_s": 0.1},
+                "yam_episode": {"wait_for_record_button": False},
+            },
+        )
+
+        def tick(frame):
+            transport.zmq.frame = frame
+            time.sleep(0.05)
+            return env.step(np.zeros(14, dtype=np.float32))[-1]
+
+        held = {"grip": 1.0}
+        moved = {**held, "position": [0.0, 0.0, -0.1]}
+        try:
+            transport.zmq.frame = pico_packet()
+            env.reset()
+            assert tick(pico_packet())["pico_fault"] is None
+            assert tick(pico_packet(left=held, right=held))["left"]
+            measured = base.get_joint_positions().copy()
+            solvers["left"].slow = left_slow
+            solvers["right"].slow = True
+            info = tick(pico_packet(left=moved, right=moved))
+            assert info["right_ik_fault"] == "solve_timeout"
+            if left_slow:
+                assert info["left_ik_fault"] == "solve_timeout"
+                assert info["pico_fault"] is None
+            else:
+                assert info["pico_fault"] == "left:stale_after_ik"
+                assert not info["left"] and not info["right"]
+            assert np.allclose(info["accepted_action"], measured)
+        finally:
+            env.close()
+
+
 def test_so101_leader_reports_radians_and_a_zero_to_one_grip():
     """The leader is the same servos as the follower, so it converts alike."""
     from robot_mocks import mocked_sdks
@@ -3031,6 +3990,7 @@ def test_so101_env_is_driven_by_its_leader():
             env_idx=0,
             env_cfg={
                 "teleop": [{"so101_leader": {"port": "/dev/mock-leader"}}],
+                "so101_episode_wrapper": "start_end",
                 "no_gripper": False,
                 "use_relative_frame": False,
             },
@@ -3042,6 +4002,9 @@ def test_so101_env_is_driven_by_its_leader():
         )
         try:
             env.reset()
+            leader = list(env.get_wrapper_attr("device").group.devices)[0]
+            assert leader._device.positions["shoulder_pan.pos"] == pytest.approx(0.0)
+            assert leader._device.torque_enabled
             policy_action = np.zeros(6, dtype=np.float32)
 
             observation, *_ = env.step(policy_action)
@@ -3049,7 +4012,9 @@ def test_so101_env_is_driven_by_its_leader():
                 np.zeros(5)
             )
 
-            leader = list(env.get_wrapper_attr("device").group.devices)[0]
+            # The SO-101 episode wrapper owns the pre-recording hold action;
+            # leader intervention is applied once recording has started.
+            env.set_wrapper_attr("_recording", True)
             leader._device.positions.update(
                 {"shoulder_pan.pos": 45.0, "gripper.pos": 80.0}
             )
@@ -3950,6 +4915,240 @@ def test_real_robosuite_imports_with_a_mismatched_egl_index():
     assert child.returncode == 0, child.stderr
 
 
+# ---------------------------------------------------------------------------
+# HIP -> render device (AMD: DRI_PRIME for Vulkan, device index for EGL)
+# ---------------------------------------------------------------------------
+
+# An 8x W7900D node: KFD nodes 0-1 are the CPU sockets, 2-9 the GPUs in PCI bus
+# order (gfx_target_version 110000 = gfx1100).
+_W7900D_GPU_BUSES = [0x03, 0x23, 0x43, 0x63, 0x83, 0xA3, 0xC3, 0xE3]
+
+
+@pytest.fixture
+def kfd_topology(tmp_path, monkeypatch):
+    """Build a fake KFD topology and /dev/dri, and point amd_gpu at them."""
+    nodes = tmp_path / "nodes"
+    dri = tmp_path / "dri"
+    nodes.mkdir()
+    dri.mkdir()
+
+    def make(gpu_buses, gfx_target=110000, openable=None):
+        for node_id in range(2):
+            (nodes / str(node_id)).mkdir()
+            (nodes / str(node_id) / "properties").write_text(
+                "cpu_cores_count 64\ngfx_target_version 0\nlocation_id 0\n"
+            )
+        for index, bus in enumerate(gpu_buses):
+            node = nodes / str(2 + index)
+            node.mkdir()
+            node.joinpath("properties").write_text(
+                f"gfx_target_version {gfx_target}\n"
+                f"location_id {bus << 8}\n"
+                "domain 0\n"
+                f"drm_render_minor {128 + index}\n"
+            )
+            if openable is None or index in openable:
+                (dri / f"renderD{128 + index}").write_text("")
+
+    def egl_lists(render_minors):
+        """Make EGL enumerate the GPUs with these render minors, in this order."""
+        monkeypatch.setattr(
+            amd_gpu,
+            "_query_egl_index_by_render_node",
+            lambda: {
+                str(dri / f"renderD{minor}"): egl_index
+                for egl_index, minor in enumerate(render_minors)
+            },
+        )
+
+    make.egl_lists = egl_lists
+
+    monkeypatch.setattr(amd_gpu, "_KFD_TOPOLOGY_NODES", str(nodes))
+    monkeypatch.setattr(amd_gpu, "_DRI_DEVICE_DIR", str(dri))
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("MUJOCO_GL", raising=False)
+    # No EGL devices unless a test asks for them; never the host's.
+    egl_lists([])
+    amd_gpu._rdna_gpus_by_hip_device.cache_clear()
+    amd_gpu._egl_index_by_hip_device.cache_clear()
+    yield make
+    amd_gpu._rdna_gpus_by_hip_device.cache_clear()
+    amd_gpu._egl_index_by_hip_device.cache_clear()
+
+
+def test_every_hip_device_renders_on_its_own_pci_slot(kfd_topology):
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    resolved = [AMDGPUManager.get_dri_prime(hip_id) for hip_id in range(8)]
+
+    assert resolved == [f"pci-0000_{bus:02x}_00_0" for bus in _W7900D_GPU_BUSES]
+
+
+def test_the_dri_prime_mapping_accepts_string_ids(kfd_topology):
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    assert AMDGPUManager.get_dri_prime("5") == "pci-0000_a3_00_0"
+
+
+def test_unknown_and_uuid_devices_have_no_dri_prime(kfd_topology):
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    assert AMDGPUManager.get_dri_prime(8) is None
+    assert AMDGPUManager.get_dri_prime("GPU-05d35c06-da01") is None
+
+
+def test_gpus_this_process_cannot_open_are_not_numbered(kfd_topology):
+    # A container given renderD130 and renderD133 only: ROCr numbers just
+    # those two, so HIP ids 0 and 1 are buses 0x43 and 0xa3.
+    kfd_topology(_W7900D_GPU_BUSES[:6], openable={2, 5})
+
+    assert AMDGPUManager.get_dri_prime(0) == "pci-0000_43_00_0"
+    assert AMDGPUManager.get_dri_prime(1) == "pci-0000_a3_00_0"
+    assert AMDGPUManager.get_dri_prime(2) is None
+
+
+def test_rocr_visible_devices_applies_before_hip_numbering(kfd_topology, monkeypatch):
+    kfd_topology(_W7900D_GPU_BUSES)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "6,7")
+
+    assert AMDGPUManager.get_dri_prime(0) == "pci-0000_c3_00_0"
+    assert AMDGPUManager.get_dri_prime(1) == "pci-0000_e3_00_0"
+
+
+@pytest.mark.parametrize("rocr_visible", ["-1", "6,-1"])
+def test_a_negative_rocr_visible_index_pins_no_gpu(
+    kfd_topology, monkeypatch, rocr_visible
+):
+    # ROCr exposes no GPU for an out-of-range index, so none may be pinned; the
+    # last GPU must not be picked as Python's gpus[-1] would.
+    kfd_topology(_W7900D_GPU_BUSES)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", rocr_visible)
+
+    assert AMDGPUManager.get_dri_prime(0) is None
+
+
+def test_cdna_gpus_are_not_pinned(kfd_topology):
+    kfd_topology([0x0C, 0x22], gfx_target=90402)  # gfx942
+
+    assert AMDGPUManager.get_dri_prime(0) is None
+    assert AMDGPUManager.get_worker_local_env_var([0]) == {}
+
+
+def test_a_node_without_kfd_gets_no_dri_prime(kfd_topology, monkeypatch, tmp_path):
+    monkeypatch.setattr(amd_gpu, "_KFD_TOPOLOGY_NODES", str(tmp_path / "missing"))
+
+    assert AMDGPUManager.get_worker_local_env_var([3]) == {}
+
+
+def test_a_worker_renders_on_its_first_gpu(kfd_topology):
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    env_vars = AMDGPUManager.get_worker_local_env_var([5, 6])
+
+    assert env_vars == {DRI_PRIME_ENV: "pci-0000_a3_00_0"}
+
+
+def test_the_driver_leaves_the_render_device_to_the_worker(kfd_topology):
+    # The driver may run on a node with another PCI layout, so the env vars it
+    # builds for a worker carry the GPUs but not the render device.
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    env_vars = AMDGPUManager.get_accelerator_env_var(["5", "6"])
+
+    assert env_vars["HIP_VISIBLE_DEVICES"] == "5,6"
+    assert DRI_PRIME_ENV not in env_vars
+
+
+def test_only_amd_workers_resolve_a_render_device(kfd_topology):
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    amd = AcceleratorUtil.get_worker_local_env_var(AcceleratorType.AMD_GPU, [5])
+    nvidia = AcceleratorUtil.get_worker_local_env_var(AcceleratorType.NV_GPU, [5])
+
+    assert amd == {DRI_PRIME_ENV: "pci-0000_a3_00_0"}
+    assert nvidia == {}
+
+
+def test_a_worker_without_gpus_gets_no_dri_prime(kfd_topology):
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    assert AMDGPUManager.get_worker_local_env_var([]) == {}
+
+
+def test_the_kfd_topology_is_read_once(kfd_topology, monkeypatch):
+    kfd_topology(_W7900D_GPU_BUSES)
+    reads = []
+    original = amd_gpu._read_kfd_node_properties
+
+    def counting_read(node_dir):
+        reads.append(node_dir)
+        return original(node_dir)
+
+    monkeypatch.setattr(amd_gpu, "_read_kfd_node_properties", counting_read)
+
+    AMDGPUManager.get_dri_prime(0)
+    AMDGPUManager.get_dri_prime(1)
+    AMDGPUManager.get_egl_device_id(0)
+    AMDGPUManager.get_worker_local_env_var([1])
+
+    assert len(reads) == 10
+
+
+def test_a_worker_renders_egl_on_its_own_gpu(kfd_topology):
+    # Mesa lists the two GPUs in the reverse of the HIP order: HIP 0 is EGL 1
+    # and HIP 1 is EGL 0.
+    kfd_topology([0x46, 0x23], gfx_target=120001)
+    kfd_topology.egl_lists([129, 128])
+
+    assert AMDGPUManager.get_egl_device_id(0) == 1
+    assert AMDGPUManager.get_egl_device_id("1") == 0
+    assert AMDGPUManager.get_worker_local_env_var([1, 0]) == {
+        DRI_PRIME_ENV: "pci-0000_23_00_0",
+        MUJOCO_EGL_DEVICE_ID: "0",
+        EGL_DEVICE_ID: "0",
+    }
+
+
+@pytest.mark.parametrize("backend", ["osmesa", "glx"])
+def test_cpu_rendering_gets_no_egl_device(kfd_topology, monkeypatch, backend):
+    kfd_topology(_W7900D_GPU_BUSES)
+    kfd_topology.egl_lists(range(128, 136))
+    monkeypatch.setenv("MUJOCO_GL", backend)
+
+    env_vars = AMDGPUManager.get_worker_local_env_var([5])
+
+    assert env_vars == {DRI_PRIME_ENV: "pci-0000_a3_00_0"}
+
+
+def test_a_gpu_egl_does_not_list_gets_no_egl_device(kfd_topology):
+    # Mesa too old for the GPU enumerates only its software device.
+    kfd_topology(_W7900D_GPU_BUSES)
+    kfd_topology.egl_lists([])
+
+    assert AMDGPUManager.get_egl_device_id(0) is None
+    assert AMDGPUManager.get_worker_local_env_var([0]) == {
+        DRI_PRIME_ENV: "pci-0000_03_00_0"
+    }
+
+
+def test_a_node_without_egl_gets_no_egl_device(kfd_topology, monkeypatch):
+    kfd_topology(_W7900D_GPU_BUSES)
+
+    def no_egl():
+        raise OSError("libEGL.so.1: cannot open shared object file")
+
+    monkeypatch.setattr(amd_gpu, "_query_egl_index_by_render_node", no_egl)
+
+    assert AMDGPUManager.get_egl_device_id(0) is None
+
+
+def test_cdna_gpus_get_no_egl_device(kfd_topology):
+    kfd_topology([0x0C, 0x22], gfx_target=90402)  # gfx942
+    kfd_topology.egl_lists([128, 129])
+
+    assert AMDGPUManager.get_egl_device_id(0) is None
+
+
 class _FakeCudaTensor:
     def torch(self):
         return torch.tensor([1.0])
@@ -4041,6 +5240,115 @@ class _FakeEnv:
 
     def set_state(self, state):
         self.loaded_state = state
+
+
+@pytest.fixture
+def maniskill_env_class(monkeypatch):
+    # Load the wrapper without importing the SDK-backed task registry.
+    package = "rlinf.envs.sim.maniskill"
+    package_dir = Path(__file__).resolve().parents[2] / "rlinf/envs/sim/maniskill"
+    fake_package = types.ModuleType(package)
+    fake_package.__path__ = [str(package_dir)]
+    monkeypatch.setitem(sys.modules, package, fake_package)
+    sdk_modules = {
+        "mani_skill.envs.sapien_env": SimpleNamespace(BaseEnv=object),
+        "mani_skill.utils": SimpleNamespace(common=None, gym_utils=None),
+        "mani_skill.utils.common": SimpleNamespace(torch_clone_dict=dict),
+        "mani_skill.utils.structs.types": SimpleNamespace(Array=torch.Tensor),
+        "mani_skill.utils.visualization.misc": SimpleNamespace(
+            put_info_on_image=None, tile_images=None
+        ),
+    }
+    for name, module in sdk_modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location(
+        f"{package}.maniskill_env", package_dir / "maniskill_env.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.ManiskillEnv
+
+
+@pytest.fixture
+def maniskill_reset_env(maniskill_env_class):
+    class Simulator:
+        device = "cpu"
+        num_envs = 2
+        obs_mode = "state"
+
+        def __init__(self):
+            self.unwrapped = self
+
+        def reset(self, *, seed, options):
+            self.seed = seed
+            self.options = options
+            return torch.zeros(self.num_envs, 1), {}
+
+    env = object.__new__(maniskill_env_class)
+    env.env = Simulator()
+    env.cfg = OmegaConf.create(
+        {"wrap_obs_mode": "simple", "_reconfigure_on_full_reset": True}
+    )
+    env.seed = 10
+    env.use_fixed_reset_state_ids = True
+    env.reset_state_ids = torch.tensor([4, 7])
+    env.prev_step_reward = torch.ones(2)
+    env.record_metrics = True
+    env._init_metrics()
+    env.success_once[:] = True
+    return env
+
+
+def test_maniskill_fixed_eval_reset_preserves_explicit_options(maniskill_reset_env):
+    env = maniskill_reset_env
+    env.reset()
+    assert env.env.seed == 10
+    assert env.env.options["reconfigure"] is True
+    assert torch.equal(env.env.options["episode_id"], env.reset_state_ids)
+    assert not env.success_once.any()
+
+    explicit = {"episode_id": [8, 9], "reconfigure": False, "custom": "value"}
+    env.reset(seed=[31, 32], options=explicit)
+    assert env.env.seed == [31, 32]
+    assert env.env.options == explicit
+    assert env.env.options is not explicit
+
+    no_override = {"custom": "value"}
+    env.reset(seed=0, options=no_override)
+    assert env.env.seed == 0
+    assert env.env.options["reconfigure"] is True
+    assert torch.equal(env.env.options["episode_id"], env.reset_state_ids)
+    assert no_override == {"custom": "value"}
+
+
+def test_maniskill_partial_auto_reset_uses_selected_fixed_ids(maniskill_reset_env):
+    env = maniskill_reset_env
+    dones = torch.tensor([False, True])
+    _, infos = env._handle_auto_reset(dones, {}, {"success": dones})
+
+    assert env.env.seed is None
+    assert set(env.env.options) == {"env_idx", "episode_id"}
+    assert env.env.options["env_idx"].tolist() == [1]
+    assert env.env.options["episode_id"].tolist() == [7]
+    assert env.success_once.tolist() == [True, False]
+    assert torch.equal(infos["_final_info"], dones)
+
+    options = {"env_idx": torch.tensor([0]), "custom": "value"}
+    env.reset(seed=0, options=options)
+    assert env.env.seed == 0
+    assert env.env.options == options
+
+
+@pytest.mark.parametrize("fixed_ids", [False, True])
+def test_maniskill_training_reset_keeps_reconfigure_default(
+    maniskill_reset_env, fixed_ids
+):
+    env = maniskill_reset_env
+    del env.cfg._reconfigure_on_full_reset
+    env.use_fixed_reset_state_ids = fixed_ids
+    env.reset()
+    assert "reconfigure" not in env.env.options
+    assert ("episode_id" in env.env.options) is fixed_ids
 
 
 class _FakeManiskillEnv:
@@ -4427,3 +5735,1998 @@ def test_robotwin_eval_success_seed_order_is_controlled_by_base_seed():
 
     assert selected_seed_0 == selected_seed_0_again
     assert selected_seed_0 != selected_seed_1
+
+
+def _wait_until(predicate: Any, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+def test_r2_reach_env_dummy_and_faked_sdk():
+    """R2ReachEnv supports dummy mode, single/dual arms, hands, mobile base, and faked RFrame SDK."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    # 1. Dummy mode (no hardware or SDK connection)
+    dummy_env = R2ReachEnv(
+        override_cfg={
+            "is_dummy": True,
+            "enable_camera_player": False,
+            "step_frequency": 10000.0,
+        },
+        worker_info=None,
+        robot_info=_robot_info(
+            R2Config(node_rank=0, enable_base=True, cameras=["head", "wrist_left"])
+        ),
+        env_idx=0,
+    )
+    try:
+        # 2*(7 arm + 1 gripper) + 3 base = 19
+        assert dummy_env.action_space.shape == (19,)
+        assert dummy_env.robot is None
+        _assert_legacy_transition(dummy_env)
+    finally:
+        dummy_env.close()
+
+    # 2. Faked RFrame SDK (in-process connection when worker_info is None)
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        cfg = R2Config()
+        assert cfg.node_rank is None
+        assert cfg.enable_base is True
+        assert cfg.cameras == ["head", "wrist_left", "wrist_right"]
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "use_dense_reward": True,
+                "enable_random_reset": True,
+                "max_num_steps": 3,
+            },
+            worker_info=None,
+            robot_info=_robot_info(cfg),
+            env_idx=0,
+        )
+        try:
+            assert env.robot.owners()[0].node_rank is None
+            obs, _ = env.reset(seed=42)
+            assert env.observation_space.contains(obs)
+            assert obs["state"]["arm_joint_position"].shape == (14,)
+            assert obs["state"]["tcp_pose"].shape == (12,)
+            assert obs["state"]["gripper_position"].shape == (2,)
+            assert obs["state"]["base_pose"].shape == (3,)
+            assert set(obs["frames"]) == {"head", "wrist_left", "wrist_right"}
+
+            target_action = np.zeros(env.action_space.shape, dtype=np.float32)
+            obs, reward, terminated, truncated, _ = env.step(target_action)
+            assert env.observation_space.contains(obs)
+            assert np.isfinite(reward)
+            assert not truncated
+        finally:
+            env.close()
+
+        # 3. Auto-detecting 20-DoF + 6-DoF dexterous hands when R2Config leaves them unset
+        controller.configure(body_dof=20, end_effector_type="hand")
+        try:
+            auto_cfg = R2Config(node_rank=0, enable_base=False, cameras=[])
+            hand_env = R2ReachEnv(
+                override_cfg={
+                    "is_dummy": False,
+                    "enable_camera_player": False,
+                    "step_frequency": 10000.0,
+                },
+                worker_info=None,
+                robot_info=_robot_info(auto_cfg),
+                env_idx=0,
+            )
+            try:
+                assert hand_env.hardware.body_dof == 20
+                assert hand_env.hardware.end_effector_type == "hand"
+                # 2 * (7 arm + 6 hand) = 26
+                assert hand_env.action_space.shape == (26,)
+                obs, _ = hand_env.reset(seed=7)
+                assert hand_env.observation_space.contains(obs)
+                assert obs["state"]["gripper_position"].shape == (12,)
+            finally:
+                hand_env.close()
+        finally:
+            controller.configure()
+
+        # 4. Fault recovery during step() truncates episode when truncate_on_fault_recovery=True
+        fault_cfg = R2Config(
+            node_rank=0,
+            cameras=[],
+            enable_fault_recovery=True,
+        )
+        fault_env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "max_num_steps": 50,
+                "truncate_on_fault_recovery": True,
+            },
+            worker_info=None,
+            robot_info=_robot_info(fault_cfg),
+            env_idx=0,
+        )
+        try:
+            fault_env.reset(seed=11)
+            conn = fault_env.robot.owners()[0]
+            controller.report_health("M.ARM-E-501")
+
+            action = np.full(fault_env.action_space.shape, 0.15, dtype=np.float32)
+            obs, _reward, terminated, truncated, info = fault_env.step(action)
+            assert fault_env.observation_space.contains(obs)
+            assert not terminated
+            assert truncated is True
+            assert info.get("fault_truncated") is True
+            assert info["robot_fault"]["level"] == "recoverable_fault"
+            assert "M.ARM-E-501" in info["robot_fault"]["error_message"]
+            assert fault_env.robot.diagnose().healthy is True
+
+            # Subsequent step after recovery runs normally without truncation
+            obs2, _, _, truncated2, info2 = fault_env.step(action)
+            assert truncated2 is False
+            assert "robot_fault" not in info2
+
+            # When truncate_on_fault_recovery=False, recovery still reports info["robot_fault"] without truncating
+            fault_env.config.truncate_on_fault_recovery = False
+            conn._recovery_timestamps.clear()
+            controller.report_health(
+                "C.MC-E-804", message="GENERAL_ERROR(MOTION,COLLISION_DETECTED,robot)"
+            )
+            _, _, _, truncated3, info3 = fault_env.step(action)
+            assert truncated3 is False
+            assert "fault_truncated" not in info3
+            assert info3["robot_fault"]["error_code"] == 304
+        finally:
+            fault_env.close()
+
+        # 5. Dual-arm PICO VR teleoperation via build_stack on R2ReachEnv
+        from robot_mocks.teleop import pico_packet
+
+        from rlinf.envs.real.wrappers import build_stack
+        from rlinf.robotics.parts.arms.r2 import (
+            R2_LEFT_READY_QPOS,
+            R2_RIGHT_READY_QPOS,
+        )
+        from rlinf.robotics.parts.transports import pico as pico_transport
+
+        teleop_addr = "tcp://x:1"
+        teleop_cfg = {
+            "no_gripper": False,
+            "pico": {"zmq_addr": teleop_addr},
+            "teleop": [
+                {"pico": {"drives": "left"}},
+                {"pico": {"drives": "right"}},
+            ],
+        }
+        raw_r2 = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "reset_joint_qpos": tuple(
+                    float(x)
+                    for x in np.concatenate([R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS])
+                ),
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(node_rank=0, cameras=[])),
+            env_idx=0,
+        )
+        wrapped_r2 = build_stack(raw_r2, teleop_cfg)
+        try:
+            obs, _ = wrapped_r2.reset(seed=5)
+            zmq = pico_transport.zmq
+
+            def _pub_until(packet: dict, check):
+                devices = [entry.device for entry in wrapped_r2.device.group.entries]
+                zmq.frame = packet
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    readings = [d.get_observation() for d in devices]
+                    if check(readings):
+                        return
+                    time.sleep(0.002)
+                raise AssertionError(f"Timed out waiting for PICO packet: {readings}")
+
+            # Release grip first to clear startup latch
+            _pub_until(
+                pico_packet(),
+                lambda rs: all(r["calibrated"] and not r["held"] for r in rs),
+            )
+            policy_zero = np.zeros(wrapped_r2.action_space.shape, dtype=np.float32)
+            wrapped_r2.step(policy_zero)
+
+            # Squeeze both grips to anchor current ready pose
+            _pub_until(
+                pico_packet(left={"grip": 1.0}, right={"grip": 1.0}),
+                lambda rs: all(r["held"] for r in rs),
+            )
+            obs, _, _, _, info = wrapped_r2.step(policy_zero)
+            assert "intervene_action" in info
+            assert "intervene_flag" in info
+
+            # Move right controller 4 cm forward (-Z in PICO -> +X in robot base) and close right gripper (A)
+            tcp_before = obs["state"]["tcp_pose"].copy()
+            _pub_until(
+                pico_packet(
+                    {"A": True},
+                    left={"grip": 1.0},
+                    right={"grip": 1.0, "position": [0.0, 0.0, -0.04]},
+                ),
+                lambda rs: rs[1]["position_delta"][0] > 0.03 and rs[1]["grip_close"],
+            )
+            wrapped_r2.step(policy_zero)
+            # The stream carries the right TCP forward while the left stays anchored.
+            assert _wait_until(
+                lambda: (
+                    raw_r2._get_observation()["state"]["tcp_pose"][6]
+                    > tcp_before[6] + 0.008
+                )
+            )
+            obs = raw_r2._get_observation()
+            assert np.allclose(obs["state"]["tcp_pose"][:3], tcp_before[:3], atol=2e-3)
+            assert obs["state"]["gripper_position"][1] == pytest.approx(0.0)
+        finally:
+            wrapped_r2.close()
+
+        # 6. _run_pico_teleop in test_r2_env drives right arm independently when left controller is untracked
+        from toolkits.realworld_check.test_r2_env import _run_pico_teleop
+
+        solo_env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "reset_joint_qpos": tuple(
+                    float(x)
+                    for x in np.concatenate([R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS])
+                ),
+            },
+            worker_info=None,
+            robot_info=_robot_info(R2Config(node_rank=0, cameras=[])),
+            env_idx=0,
+        )
+        try:
+            solo_obs0, _ = solo_env.reset(seed=6)
+            tcp0 = solo_obs0["state"]["tcp_pose"].copy()
+            zmq = pico_transport.zmq
+            # Left controller untracked ([0,0,0,0] quat), right controller squeezed and moved forward
+            frames = [
+                pico_packet(
+                    left={"orientation": [0.0, 0.0, 0.0, 0.0], "grip": 0.0},
+                    right={"grip": 0.0},
+                ),
+                pico_packet(
+                    left={"orientation": [0.0, 0.0, 0.0, 0.0], "grip": 0.0},
+                    right={"grip": 1.0},
+                ),
+                pico_packet(
+                    {"A": True},
+                    left={
+                        "orientation": [0.0, 0.0, 0.0, 0.0],
+                        "grip": 0.0,
+                        "axis": [0.0, 0.8],
+                    },
+                    right={
+                        "grip": 1.0,
+                        "position": [0.0, 0.0, -0.06],
+                        "axis": [-0.6, 0.0],
+                    },
+                ),
+                pico_packet(
+                    left={
+                        "orientation": [0.0, 0.0, 0.0, 0.0],
+                        "grip": 0.0,
+                        "axis": [0.0, 0.8],
+                    },
+                    right={
+                        "grip": 0.0,
+                        "position": [0.0, 0.0, -0.06],
+                        "axis": [-0.6, 0.0],
+                    },
+                ),
+            ]
+            step_counter = {"i": 0}
+            orig_step = solo_env.step
+
+            def _SteppingWithPackets(action):
+                idx = min(step_counter["i"], len(frames) - 1)
+                zmq.frame = frames[idx]
+                time.sleep(0.015)
+                step_counter["i"] += 1
+                return orig_step(action)
+
+            zmq.frame = frames[0]
+            solo_env.step = _SteppingWithPackets
+            final_obs = _run_pico_teleop(solo_env, zmq_addr=teleop_addr, max_steps=6)
+            assert _wait_until(
+                lambda: (
+                    solo_env._get_observation()["state"]["tcp_pose"][6]
+                    > tcp0[6] + 0.005
+                )
+            )
+            assert solo_env._get_observation()["state"]["gripper_position"][
+                1
+            ] == pytest.approx(0.0)
+            assert final_obs["state"]["base_velocity"][0] > 0.02
+            assert final_obs["state"]["base_velocity"][2] > 0.02
+        finally:
+            solo_env.close()
+
+
+def test_r2_env_on_hardware_uses_the_measured_waist_and_refuses_a_failed_reset():
+    """R2Env solves teleop IK in the measured waist frame and never starts from a failed reset."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.arms.r2 import (
+        R2_LEFT_READY_QPOS,
+        _compute_r2_arm_fk_and_jacobian_matrix,
+    )
+
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
+        controller.joints.update({"J_AnklePitch": 0.2, "J_Knee": 0.3})
+        cfg = R2Config(
+            node_rank=0,
+            enable_base=False,
+            cameras=[],
+            body_dof=21,
+            end_effector_type="gripper",
+        )
+        env = R2ReachEnv(
+            override_cfg={
+                "is_dummy": False,
+                "enable_camera_player": False,
+                "step_frequency": 10000.0,
+                "reset_duration": 0.2,
+            },
+            worker_info=None,
+            robot_info=_robot_info(cfg),
+            env_idx=0,
+        )
+        try:
+            env._get_observation()
+            fk = env.arm_kinematics("left").fk(R2_LEFT_READY_QPOS)
+            measured, _, _, _ = _compute_r2_arm_fk_and_jacobian_matrix(
+                "left", R2_LEFT_READY_QPOS, [0.2, 0.3, 0.0, 0.0, 0.0]
+            )
+            upright, _, _, _ = _compute_r2_arm_fk_and_jacobian_matrix(
+                "left", R2_LEFT_READY_QPOS
+            )
+            assert np.allclose(fk[:3, 3], measured)
+            assert np.linalg.norm(measured - upright) > 0.05
+
+            # A reset that cannot run raises rather than starting an episode.
+            env.robot.configure_fault_recovery(enable_fault_recovery=False)
+            controller.report_health("M.ARM-E-501")
+            with pytest.raises(RuntimeError, match="rest pose"):
+                env.reset()
+        finally:
+            env.close()
+
+
+def test_lekiwi_stops_when_wheel_observation_fails():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.lekiwi import LeKiwiDriveEnv
+    from rlinf.robotics import LeKiwiConfig
+
+    with mocked_sdks() as made:
+        env = LeKiwiDriveEnv(
+            {"enable_camera_player": False, "step_frequency": 1000.0},
+            robot_info=_robot_info(LeKiwiConfig(node_rank=None, serial_port="fake")),
+        )
+        bus_cls = made["lerobot.motors.feetech"].FeetechMotorsBus
+        bus = bus_cls.instances[-1]
+        try:
+            bus_cls.fail_read = True
+            with pytest.raises(OSError, match="simulated read failure"):
+                env.step(np.array([0.1, 0.0, 0.0]))
+            assert any(bus.commands[-2].values())
+            assert not any(bus.velocity.values())
+        finally:
+            bus_cls.fail_read = False
+            env.close()
+
+
+def test_lekiwi_stops_before_camera_retries_and_error(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.lekiwi import LeKiwiDriveEnv
+    from rlinf.robotics import LeKiwiConfig
+
+    with mocked_sdks() as made:
+        monkeypatch.setattr(
+            made["cv2"].VideoCapture, "read", lambda self: (False, None)
+        )
+        env = LeKiwiDriveEnv(
+            {
+                "enable_camera_player": False,
+                "step_frequency": 1000.0,
+                "camera_names": {"0": "front"},
+                "camera_max_age": 0.0,
+            },
+            robot_info=_robot_info(
+                LeKiwiConfig(
+                    node_rank=None,
+                    serial_port="fake",
+                    camera_serials=["0"],
+                    camera_type="uvc",
+                )
+            ),
+        )
+        bus = made["lerobot.motors.feetech"].FeetechMotorsBus.instances[-1]
+        initial_commands = len(bus.commands)
+        initial_opens = len(made["cv2"].opens)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(env.step, np.array([0.1, 0.0, 0.0]))
+                deadline = time.monotonic() + 2
+                while len(bus.commands) < initial_commands + 2:
+                    assert time.monotonic() < deadline, "Camera wait delayed the stop"
+                    time.sleep(0.01)
+                assert not future.done(), "Camera should still be waiting for a frame"
+                assert any(bus.commands[-2].values())
+                assert not any(bus.velocity.values())
+                with pytest.raises(RuntimeError, match="still delivers no frame"):
+                    future.result(timeout=15)
+            assert not any(bus.velocity.values())
+            assert len(made["cv2"].opens) == initial_opens + 2
+        finally:
+            env.close()
+
+
+def test_record_video_skips_frames_a_chunk_did_not_render(tmp_path):
+    from rlinf.envs.wrappers.record_video import RecordVideo
+
+    chunk_size = 4
+
+    def observation(value):
+        return {
+            "main_images": torch.full((1, 8, 8, 3), value, dtype=torch.uint8),
+            "wrist_images": None,
+        }
+
+    class ChunkEnv(gym.Env):
+        num_envs = 1
+        seed = 0
+
+        def chunk_step(self, actions):
+            # SIMPLE renders only the last observation of a non-terminal chunk.
+            return (
+                [None] * (chunk_size - 1) + [observation(7)],
+                torch.zeros((1, chunk_size)),
+                torch.zeros((1, chunk_size), dtype=torch.bool),
+                torch.zeros((1, chunk_size), dtype=torch.bool),
+                [{} for _ in range(chunk_size)],
+            )
+
+    env = RecordVideo(
+        ChunkEnv(),
+        OmegaConf.create({"video_base_dir": str(tmp_path), "info_on_video": False}),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        env.chunk_step(None)
+
+    assert len(env.render_images) == 1
+    assert np.all(env.render_images[0] == 7)
+
+
+class _RecordingScene:
+    """Stand-in for a SAPIEN scene that records the cameras it is asked for."""
+
+    def __init__(self):
+        self.cameras = []
+        self.steps = 0
+
+    def add_camera(self, name, width, height, fovy, near, far):
+        self.cameras.append((name, near, far))
+        return name
+
+    def step(self):
+        self.steps += 1
+
+
+def _fake_robotwin_camera_class():
+    """A class shaped like RoboTwin's envs.camera.Camera, with its 0.1 m near."""
+
+    class Camera:
+        def __init__(self, bias=0, random_head_camera_dis=0, **kwags):
+            self.bias = bias
+
+        def load_camera(self, scene):
+            near, far = 0.1, 100
+            self.head = scene.add_camera(
+                name="head", width=320, height=240, fovy=1.0, near=near, far=far
+            )
+            self.left = scene.add_camera(
+                name="left", width=320, height=240, fovy=1.0, near=near, far=far
+            )
+            scene.step()
+
+    return Camera
+
+
+def test_each_robotwin_camera_uses_its_own_tasks_near_plane():
+    # A training and an evaluation env in one worker build their cameras from
+    # their own task arguments, in any order, on every reset.
+    camera_cls = _fake_robotwin_camera_class()
+    robotwin_env.install_camera_near_plane(camera_cls)
+    train_scene, eval_scene = _RecordingScene(), _RecordingScene()
+
+    train_camera = camera_cls(bias=0.1, camera_near=0.01)
+    eval_camera = camera_cls(bias=0.1, camera_near=0.05)
+    eval_camera.load_camera(eval_scene)
+    train_camera.load_camera(train_scene)
+
+    assert train_scene.cameras == [("head", 0.01, 100), ("left", 0.01, 100)]
+    assert eval_scene.cameras == [("head", 0.05, 100), ("left", 0.05, 100)]
+    assert (train_camera.head, train_camera.bias) == ("head", 0.1)
+    assert train_scene.steps == 1  # other scene calls reach the real scene
+
+
+@pytest.mark.parametrize("task_args", [{}, {"camera_near": None}])
+def test_a_robotwin_camera_without_a_near_plane_keeps_robotwins_value(task_args):
+    camera_cls = _fake_robotwin_camera_class()
+    robotwin_env.install_camera_near_plane(camera_cls)
+    robotwin_env.install_camera_near_plane(camera_cls)  # a second install is a no-op
+    scene = _RecordingScene()
+
+    camera_cls(**task_args).load_camera(scene)
+
+    assert [near for _, near, _ in scene.cameras] == [0.1, 0.1]
+
+
+@pytest.mark.parametrize(
+    ("env_cfg", "expected_near"),
+    [({}, robotwin_env.DEFAULT_CAMERA_NEAR), ({"camera_near": None}, None)],
+)
+def test_robotwin_env_passes_its_camera_near_to_robotwin(
+    monkeypatch, env_cfg, expected_near
+):
+    # Fake the RoboTwin modules RoboTwinEnv imports; capture what it hands over.
+    camera_cls = _fake_robotwin_camera_class()
+    handed_over = {}
+
+    class FakeVectorEnv:
+        def __init__(self, task_config, n_envs, env_seeds):
+            handed_over.update(task_config=task_config, n_envs=n_envs)
+
+    for name in ("envs", "robotwin", "robotwin.envs"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(
+        sys.modules, "envs.camera", types.SimpleNamespace(Camera=camera_cls)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "robotwin.envs.vector_env",
+        types.SimpleNamespace(VectorEnv=FakeVectorEnv),
+    )
+    monkeypatch.setattr(robotwin_env.mp, "set_start_method", lambda *a, **k: None)
+    monkeypatch.setenv("ASSETS_PATH", "unused")
+
+    env = robotwin_env.RoboTwinEnv.__new__(robotwin_env.RoboTwinEnv)
+    env.cfg = OmegaConf.create(
+        {
+            "assets_path": "/assets",
+            "task_config": {"task_name": "place_shoe"},
+            **env_cfg,
+        }
+    )
+    env.num_envs = 2
+    env.reset_state_ids = torch.tensor([7, 8])
+    env._init_env()
+
+    assert handed_over["task_config"]["camera_near"] == expected_near
+    assert handed_over["task_config"]["task_name"] == "place_shoe"
+    assert "camera_near" not in env.cfg.task_config  # the config is not modified
+    assert camera_cls._rlinf_camera_near_installed
+
+
+@pytest.mark.parametrize("state", ["parked", "unparked", "faulted", "close_error"])
+def test_arx5_close_releases_sessions_and_executors(monkeypatch, state):
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    signals = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    env = DualARX5Env(
+        {
+            "require_camera": False,
+            "close_joint_timeout_s": 0.01,
+            "joint_return_stall_timeout_s": 0.01,
+        },
+        robot_info=_robot_info(DualARX5Config(node_rank=0)),
+    )
+    robot = env.robot
+    executors = env._arm_executors
+    # Start the workers so shutdown is exercised as well as SDK release.
+    for executor in executors:
+        executor.submit(lambda: None).result(timeout=5)
+    devices = sdk.SingleArm.instances
+    for device in devices:
+        if state == "unparked":
+            device.joints[1:3] = 1.0
+            device.stalled = True
+        elif state == "faulted":
+            device.fault = "latched fault"
+    if state == "close_error":
+        devices[-1].close_error = True
+        with pytest.raises(RuntimeError, match="SDK close failed"):
+            env.close()
+    else:
+        env.close()
+    env.close()
+    assert all(device.close_count == 1 for device in devices)
+    assert all(not owner.is_connected for owner in robot.owners())
+    assert env.robot is None
+    assert env._arms is None
+    assert env._arm_executors is None
+    assert env._closed
+    assert {s: signal.getsignal(s) for s in signals} == signals
+    for executor in executors:
+        with pytest.raises(RuntimeError, match="shutdown"):
+            executor.submit(lambda: None)
+
+
+@pytest.mark.parametrize("failed_component", ["right_arm", "camera"])
+def test_arx5_failed_startup_rolls_back_open_sessions(monkeypatch, failed_component):
+    import cv2
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    sdk = arx5()["bimanual"]
+    hardware = DualARX5Config(node_rank=0)
+    if failed_component == "right_arm":
+        sdk.SingleArm.fail_can_port = "can3"
+        message, opened_count = "CAN open failed", 1
+    else:
+        hardware.camera_type = "v4l2"
+        hardware.base_camera_serials = ["/dev/video-test"]
+        monkeypatch.setattr(
+            cv2, "VideoCapture", Mock(side_effect=RuntimeError("camera open failed"))
+        )
+        message, opened_count = "camera open failed", 2
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    signals = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    with pytest.raises(RuntimeError, match=message):
+        DualARX5Env(
+            {"require_camera": False},
+            robot_info=_robot_info(hardware),
+        )
+    assert len(sdk.SingleArm.instances) == opened_count
+    assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
+    assert {s: signal.getsignal(s) for s in signals} == signals
+
+
+def test_arx5_empty_camera_config_explains_how_to_find_devices():
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    with pytest.raises(ValueError, match="ls -l /dev/v4l/by-path/"):
+        DualARX5Env({}, robot_info=_robot_info(DualARX5Config(node_rank=0)))
+
+
+@pytest.mark.parametrize(
+    "teleop",
+    ["none", "pico", [{"pico": {"drives": "left"}}, {"pico": {"drives": "right"}}]],
+)
+def test_arx5_episode_controls_follow_teleop_selection(monkeypatch, teleop):
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.wrappers.episode import PicoEpisodeControlWrapper
+    from rlinf.robotics import DualARX5Config
+
+    monkeypatch.setitem(sys.modules, "bimanual", arx5()["bimanual"])
+    env = DualARX5Env(
+        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+    )
+    try:
+        expected = () if teleop == "none" else (PicoEpisodeControlWrapper,)
+        assert env.episode_wrappers({"teleop": teleop}) == expected
+    finally:
+        env.close()
+    dummy = DualARX5Env({"is_dummy": True})
+    try:
+        assert dummy.episode_wrappers({"teleop": teleop}) == ()
+    finally:
+        dummy.close()
+
+
+@pytest.mark.parametrize("max_step", [0, 0.02])
+def test_arx5_can_move_back_from_outside_workspace(monkeypatch, max_step):
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    env = DualARX5Env(
+        {"require_camera": False, "max_step": max_step, "reset_joint_timeout_s": 0.01},
+        robot_info=_robot_info(DualARX5Config(node_rank=0)),
+    )
+    try:
+        for device in sdk.SingleArm.instances:
+            device.pose[0] = 1.01
+        action = np.tile([0.9, 0, 0, 1, 0, 0, 0, 1, 0, 0], 2)
+        env.step(action)
+        expected_x = 0.9 if max_step == 0 else 0.99
+        for device in sdk.SingleArm.instances:
+            assert device.cartesian_targets[-1][0] == pytest.approx(expected_x)
+        # An out-of-range request is still clipped to the workspace boundary.
+        action[0] = action[10] = 2.0
+        env.step(action)
+        for device in sdk.SingleArm.instances:
+            assert device.cartesian_targets[-1][0] <= 1.0
+            device.pose[0] = 1.01
+            device.stalled = True
+        with pytest.raises(ValueError, match="reset pose is outside the workspace"):
+            env.reset()
+    finally:
+        env.close()
+
+
+def test_arx5_joint_reset_qpos_uses_radians():
+    from rlinf.envs.real.arx5 import DualARX5Env, DualARX5EnvConfig
+
+    target = np.array([[0.1, 0.2, 0.3, -0.1, 0.1, 0.1]] * 2)
+    config = DualARX5EnvConfig(joint_reset_qpos=target.tolist())
+    np.testing.assert_array_equal(config.joint_reset_qpos, target)
+    override = {
+        "is_dummy": True,
+        "joint_reset_qpos": target.tolist(),
+        "max_step": 0.03,
+        "max_step_rad": 0.4,
+    }
+    env = DualARX5Env(override)
+    try:
+        np.testing.assert_allclose(env.config.joint_reset_qpos, target)
+        assert env.config.max_step == 0.03
+        assert env.config.max_step_rad == 0.4
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"joint_reset_qpos": [[0] * 5] * 2},
+        {"joint_reset_qpos": [[0, 5, 5, 0, 0, 0]] * 2},
+        {"joint_reset_qpos": [[float("nan")] * 6] * 2},
+        {"max_step": -0.01},
+        {"max_step_rad": float("inf")},
+        {"rotation_repr": "euler"},
+    ],
+)
+def test_arx5_rejects_invalid_shared_control_settings(override):
+    from rlinf.envs.real.arx5 import DualARX5EnvConfig
+
+    with pytest.raises(ValueError):
+        DualARX5EnvConfig(**override)
+
+
+def test_arx5_collection_composes_shared_names_and_preserves_run_settings(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.real.arx5 import DualARX5EnvConfig
+    from rlinf.robotics import DualARX5Config
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = root / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        arx = compose(config_name="collect_data_dual_arx5")
+    base = OmegaConf.load(config_dir / "env/realworld_dual_arx5_tcp_rot6d.yaml")
+    base_cfg = DualARX5EnvConfig(**OmegaConf.to_container(base.override_cfg))
+    assert base_cfg.enforce_workspace_bounds is True
+    assert base_cfg.max_step_rad == 0.15
+    assert base_cfg.step_frequency == 10
+    assert base_cfg.joint_return_speed_deg_s == 10
+    assert base_cfg.joint_return_acceleration_deg_s2 == 30
+    assert base_cfg.joint_return_slowdown_deg == 3
+    assert base_cfg.joint_return_stall_timeout_s == 2
+    assert arx.env.eval.auto_reset is False
+    assert arx.env.eval.max_episode_steps == 1000
+    assert arx.env.eval.ignore_terminations is False
+    assert arx.env.eval.no_gripper is False
+    cfg = DualARX5EnvConfig(
+        **OmegaConf.to_container(arx.env.eval.override_cfg, resolve=True)
+    )
+    assert cfg.step_frequency == arx.env.eval.data_collection.fps == 30
+    assert cfg.enforce_workspace_bounds is False
+    assert cfg.max_step == 0.02
+    assert cfg.max_step_rad == 0.5
+    assert cfg.reset_joint_timeout_s == 10
+    assert cfg.close_joint_timeout_s == 30
+    assert cfg.close_park_max_deg == 0.5
+    hardware = arx.cluster.node_groups[0].hardware.configs[0]
+    hardware_cfg = DualARX5Config(**OmegaConf.to_container(hardware))
+    assert hardware_cfg.base_camera_serials == []
+    assert hardware_cfg.left_camera_serials == []
+    assert hardware_cfg.right_camera_serials == []
+    assert hardware_cfg.camera_rotations == {}
+    assert "pico_reward_wrapper" not in arx.env.eval
+    assert hardware_cfg.left_urdf_path is None
+    assert hardware_cfg.right_urdf_path is None
+    assert arx.env.eval.data_collection.get("resume", False) is False
+    assert arx.env.eval.data_collection.export_format == "lerobot_dataset"
+    for name in ("joint_reset_qpos", "rotation_repr"):
+        assert name in arx.env.eval.override_cfg
+    disabled = DualARX5EnvConfig(max_step=0, max_step_rad=0)
+    assert disabled.max_step == 0
+    assert disabled.max_step_rad == 0
+
+
+def test_arx5_collection_preserves_pico_control_and_calibration_defaults(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.real.wrappers.teleop.pico_config import split_dual_config
+    from rlinf.robotics.parts.transports.pico import PicoExpert
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    monkeypatch.setattr(PicoExpert, "start", lambda self: None)
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(config_name="collect_data_dual_arx5")
+    pico_cfg = OmegaConf.to_container(cfg.env.eval.pico, resolve=True)
+    assert pico_cfg.pop("hold_current_when_inactive") is True
+    for side_cfg in split_dual_config(pico_cfg):
+        reader = PicoExpert(**side_cfg)
+        assert reader.zmq_addr == "tcp://127.0.0.1:5555"
+        assert reader.control_trigger == "grip"
+        assert reader.control_threshold == 0.85
+        assert reader.gripper_close_threshold == 0.5
+        assert reader.gripper_trigger == "trigger"
+        assert reader.position_scale == reader.rotation_scale == 1.0
+        assert reader.max_stale_s == 0.2
+        assert reader.calibration_enabled is True
+        assert reader.require_calibration is True
+        assert reader.auto_calibrate_on_start is True
+        assert reader.calibration_button is None
+        assert reader.calibration_threshold == 0.5
+        np.testing.assert_array_equal(reader.head_forward_axis, [0, 0, -1])
+        np.testing.assert_array_equal(reader.base_position, [0, 0, 0])
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("auto_reset", False),
+        ("ignore_terminations", True),
+        ("early_stop_on_done", True),
+        ("total_num_envs", 2),
+        ("data_collection", {"enabled": True}),
+    ],
+)
+def test_arx5_pico_eval_rejects_incompatible_lifecycle(field, value):
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
+
+    base = DualARX5Env({"is_dummy": True})
+    try:
+        with pytest.raises(ValueError, match="pico_reward_wrapper"):
+            PicoEvalControlWrapper.from_cfg(
+                base, {"max_steps_per_rollout_epoch": 20, field: value}
+            )
+    finally:
+        base.close()
+
+
+def test_arx5_observe_does_not_execute_actions_and_honors_stop(monkeypatch):
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    base = DualARX5Env(
+        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+    )
+    try:
+        before = [device.pose.copy() for device in sdk.SingleArm.instances]
+        observation = base.observe()
+        assert observation["state"]["tcp_pose_rot6d"].shape == (18,)
+        assert base._steps == 0
+        for device, pose in zip(sdk.SingleArm.instances, before):
+            np.testing.assert_array_equal(device.pose, pose)
+        base.request_stop()
+        with pytest.raises(KeyboardInterrupt):
+            base.observe()
+    finally:
+        base.close()
+
+
+@pytest.mark.parametrize("button,reward", [("X", 1.0), ("A", 0.0)])
+def test_arx5_pico_eval_stops_chunk_and_closes_owned_reader(
+    monkeypatch, button, reward
+):
+    from robot_mocks import mocked_sdks
+    from robot_mocks.sdks import arx5
+    from robot_mocks.teleop import SCRIPTED_OPERATOR, pico_packet
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import DualARX5Config
+
+    with mocked_sdks(extra=arx5()) as sdks:
+        from rlinf.robotics.parts.transports import pico as transport
+
+        monkeypatch.setattr(transport, "zmq", sdks["zmq"])
+        base = DualARX5Env(
+            {
+                "require_camera": False,
+                "joint_reset_qpos": [[0.0] * 6] * 2,
+                "step_frequency": 20,
+            },
+            robot_info=_robot_info(DualARX5Config(node_rank=0)),
+        )
+        env = build_stack(
+            base,
+            {
+                "teleop": "none",
+                "pico_reward_wrapper": "eval",
+                "max_steps_per_rollout_epoch": 20,
+                "pico": {"zmq_addr": SCRIPTED_OPERATOR},
+            },
+        )
+        # The fake publisher presses B at phase 5; the real reader and wrapper
+        # still process the packet and wait for that rising edge.
+        transport.zmq.operator_started = time.monotonic() - 4.5
+        sockets = []
+        try:
+            obs, _ = env.reset()
+            assert all(
+                device.gripper == 5.0 for device in sdks["bimanual"].SingleArm.instances
+            )
+            assert obs["state"]["tcp_pose_rot6d"].shape == (18,)
+            sockets = list(transport.zmq.sockets)
+            for socket in sockets:
+                socket.address = "mock://controlled"
+            transport.zmq.frame = pico_packet({button: True})
+            action = np.zeros(20, dtype=np.float32)
+            done = False
+            for count in range(1, 11):
+                _, result_reward, done, _, info = env.step(action)
+                if done:
+                    break
+            assert done and result_reward == reward
+            assert info["pico_episode_event"] == (
+                "end_success" if reward else "end_failure"
+            )
+            executed = base._steps
+            transport.zmq.frame = pico_packet({"B": True})
+            for _ in range(20 - count):
+                assert not env.step(action)[2]
+            assert base._steps == executed
+            # The budget is exhausted: final auto-reset must not move or wait for B.
+            final, _ = env.reset()
+            assert final is not None and base._steps == executed
+        finally:
+            env.close()
+            env.close()
+        assert all(socket.closed for socket in sockets)
+        assert all(
+            device.close_count == 1 for device in sdks["bimanual"].SingleArm.instances
+        )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, failed):
+    import asyncio
+    import inspect
+    import logging
+
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    base = DualARX5Env(
+        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+    )
+    # Only the scheduler constructor is bypassed; cleanup runs on a real env
+    # and real drivers backed by the external SDK fake.
+    worker = object.__new__(EnvWorker)
+    worker.eval_env_list = [base]
+    worker.should_stop = False
+    worker._active_proxy_eval_tasks = {}
+    worker._logger = logging.getLogger("arx5-cleanup-test")
+    worker._stacklevel = 1
+
+    async def close():
+        worker._eval_future = asyncio.get_running_loop().create_future()
+        if failed:
+            worker._eval_future.set_exception(RuntimeError("evaluation failed"))
+            await worker.close_eval_envs()
+            assert isinstance(worker._eval_future.exception(), RuntimeError)
+        else:
+            worker._eval_future.set_result({})
+            await worker.close_eval_envs()
+
+    try:
+        asyncio.run(close())
+        assert worker.should_stop
+        assert base._closed
+        assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
+        # Calling evaluate() after close_eval_envs() must return immediately
+        # without resetting should_stop or touching closed envs.
+        assert asyncio.run(inspect.unwrap(EnvWorker.evaluate)(worker, None, None)) == {}
+        assert worker.should_stop
+    finally:
+        base.close()
+
+
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperative):
+    import asyncio
+    import inspect
+    import threading
+
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.workers.env.env_worker import EnvWorker
+    from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
+
+    env = DualARX5Env({"is_dummy": True}) if cooperative else gym.make("CartPole-v1")
+    wrapped = object.__new__(RealWorldEnv)
+    wrapped.env = SimpleNamespace(envs=[env])
+    worker = object.__new__(EnvWorker)
+    worker.eval_env_list = [wrapped if cooperative else env]
+    worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
+    worker._eval_future = None
+    worker.should_stop = False
+    worker.eval_rollout_epoch = 0
+    worker.n_eval_chunk_steps = 1
+    worker.model_cfg = SimpleNamespace(num_action_chunks=1)
+    worker.stage_num = 1
+    worker.eval_enable_offload = False
+    caller_thread = threading.current_thread()
+    eval_threads = []
+    orig_evaluate = EnvWorker._evaluate
+
+    def record_thread(self, *args, **kwargs):
+        eval_threads.append(threading.current_thread())
+        return orig_evaluate(self, *args, **kwargs)
+
+    worker._evaluate = record_thread.__get__(worker, EnvWorker)
+    try:
+        # Unwrap only the scheduler's timing decorator; execute the actual worker.
+        result = asyncio.run(
+            inspect.unwrap(EnvWorker.evaluate)(worker, object(), object())
+        )
+        assert result == {}
+        assert worker._eval_future is None
+        assert (eval_threads[0] is not caller_thread) == cooperative
+
+        # Subclasses with a sync evaluate() override never report cooperative stop.
+        rtc_worker = object.__new__(RTCEnvWorker)
+        rtc_worker.eval_env_list = [wrapped]
+        assert not rtc_worker.supports_cooperative_stop()
+    finally:
+        env.close()
+
+
+def test_eval_budget_steps_decoupled_from_cooperative_and_validated():
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    base = DualARX5Env({"is_dummy": True})
+    pico_env = PicoEvalControlWrapper(base, budget_steps=100)
+    try:
+        with pytest.raises(ValueError, match="positive integer"):
+            pico_env.set_eval_budget_steps(0)
+
+        wrapped = object.__new__(RealWorldEnv)
+        wrapped.env = SimpleNamespace(envs=[pico_env])
+        worker = object.__new__(EnvWorker)
+        worker.eval_env_list = [wrapped]
+        worker.eval_assignment = SimpleNamespace(
+            cfg=OmegaConf.create({"auto_reset": True}), scoped=lambda metrics: {}
+        )
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 3
+        worker.model_cfg = SimpleNamespace(num_action_chunks=5)
+        worker.stage_num = 1
+        worker.eval_enable_offload = False
+
+        # Even with cooperative=False, _evaluate() propagates the floor-divided
+        # budget via set_eval_budget_steps without passing options to reset().
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 0
+        with pytest.raises(ValueError, match="positive integer"):
+            worker._evaluate(None, None, cooperative=False)
+
+        # Positive budget propagates cleanly and rejects reset(options=...).
+        seen_reset_kwargs = []
+
+        def fake_reset(**kwargs):
+            seen_reset_kwargs.append(kwargs)
+            raise RuntimeError("stop after reset")
+
+        wrapped.reset = fake_reset
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 3
+        worker.eval_num_envs_per_stage = 1
+        worker.eval_prev_done = [None]
+        with pytest.raises(RuntimeError, match="stop after reset"):
+            worker._evaluate(None, None, cooperative=False)
+        assert pico_env.budget_steps == 30
+        assert seen_reset_kwargs == [{}]
+    finally:
+        pico_env.close()
+
+
+def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkeypatch):
+    from rlinf.envs.wrappers.record_video import RecordVideo
+
+    class ClosingEnv(gym.Env):
+        def __init__(self):
+            self.seed = 7
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            del self.seed
+
+    writers = []
+
+    class FakeVideoWriter:
+        def __init__(self, path, fps):
+            self.path = Path(path)
+            self.fps = fps
+            self.frames = []
+            self.closed = False
+
+        def append_data(self, frame):
+            self.frames.append(frame)
+
+        def close(self):
+            self.closed = True
+            self.path.write_bytes(b"mp4")
+
+    def fake_get_writer(path, fps):
+        writer = FakeVideoWriter(path, fps)
+        writers.append(writer)
+        return writer
+
+    monkeypatch.setattr(
+        "rlinf.envs.wrappers.record_video.imageio.get_writer",
+        fake_get_writer,
+    )
+
+    env = ClosingEnv()
+    video_cfg = SimpleNamespace(
+        video_base_dir=str(tmp_path),
+        fps=10,
+        info_on_video=False,
+        extra_info_on_video=[],
+    )
+    wrapper = RecordVideo(env, video_cfg, video_sub_dir="named_task")
+    wrapper.render_images = [np.zeros((8, 8, 3), dtype=np.uint8)]
+    wrapper.close()
+    assert env.closed
+    expected_path = tmp_path / "seed_7" / "named_task" / "0.mp4"
+    assert expected_path.exists()
+    assert len(writers) == 1
+    assert writers[0].path == expected_path
+    assert writers[0].fps == 10
+    assert len(writers[0].frames) == 1
+    assert writers[0].closed
+    wrapper.close()
+    assert len(writers) == 1
+
+    # Partial flush failure still closes the wrapped env and stays idempotent.
+    env2 = ClosingEnv()
+    wrapper2 = RecordVideo(env2, video_cfg, video_sub_dir="retry_task")
+    wrapper2.render_images = [np.zeros((8, 8, 3), dtype=np.uint8)]
+    monkeypatch.setattr(
+        "rlinf.envs.wrappers.record_video.os.makedirs",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        wrapper2.close()
+    assert env2.closed
+    wrapper2.close()
+
+
+def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+
+    events = []
+
+    class ImmediateHandle:
+        def __init__(self, value=None, error=None):
+            self._value = value
+            self._error = error
+
+        def wait(self):
+            if self._error is not None:
+                raise self._error
+            return self._value
+
+    runner = object.__new__(EmbodiedEvalRunner)
+    runner.session_server = None
+    runner.session_router = None
+    runner._session_stopped = False
+    runner._session_serve_handles = []
+    runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
+    runner.metric_logger = SimpleNamespace(
+        log_path=str(tmp_path),
+        log=lambda step, data: events.append(("metric_log", data)),
+        finish=lambda: events.append(("metric_finish", None)),
+    )
+    runner.evaluate = lambda: {"success_rate": 1.0}
+    runner.env = SimpleNamespace(
+        supports_cooperative_stop=lambda: ImmediateHandle([True]),
+        close_eval_envs=lambda: (
+            events.append(("close_eval_envs", None))
+            or ImmediateHandle(error=RuntimeError("park timeout"))
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="park timeout"):
+        runner.run()
+
+    names = [name for name, _ in events]
+    assert names == ["log", "metric_log", "close_eval_envs", "metric_finish"]
+
+
+def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
+    import asyncio
+    import inspect
+    import logging
+    import threading
+
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    closed = []
+
+    def fail_close():
+        closed.append("stage0")
+        raise RuntimeError("stage0 close failed")
+
+    worker = object.__new__(EnvWorker)
+    worker.eval_env_list = [
+        SimpleNamespace(close=fail_close),
+        SimpleNamespace(close=lambda: closed.append("stage1")),
+    ]
+    worker.should_stop = False
+    worker._eval_future = None
+    worker._active_proxy_eval_tasks = {}
+    worker._logger = logging.getLogger("eval-close-stages-test")
+    worker._stacklevel = 1
+
+    with pytest.raises(RuntimeError, match="stage0 close failed"):
+        asyncio.run(worker.close_eval_envs())
+    assert closed == ["stage0", "stage1"]
+
+    # Cancelling evaluate() must keep _eval_future until the executor thread finishes.
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_eval(*_args, **_kwargs):
+        entered.set()
+        release.wait(5)
+        return {}
+
+    async def cancel_mid_eval():
+        worker2 = object.__new__(EnvWorker)
+        worker2.eval_env_list = [SimpleNamespace(supports_cooperative_stop=True)]
+        worker2.should_stop = False
+        worker2._eval_future = None
+        worker2._evaluate_stoppable = blocked_eval
+        task = asyncio.create_task(
+            inspect.unwrap(EnvWorker.evaluate)(worker2, object(), object())
+        )
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert worker2._eval_future is not None and not worker2._eval_future.done()
+        release.set()
+        await asyncio.wait([worker2._eval_future])
+
+    asyncio.run(cancel_mid_eval())
+
+
+def test_data_collector_stop_propagates_teardown_exception():
+    import asyncio
+    import threading
+
+    from examples.embodiment.collect_real_data import DataCollector
+
+    collector = object.__new__(DataCollector)
+    collector._stop_requested = threading.Event()
+    collector._resources_closed = False
+    collector.log_info = lambda *_a, **_kw: None
+    collector.env = SimpleNamespace(
+        request_stop=lambda: None,
+        close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
+    )
+    collector.replay_buffer = None
+
+    async def run_and_stop():
+        loop = asyncio.get_running_loop()
+        collector._run_future = loop.create_future()
+        collector._run_future.set_exception(RuntimeError("park failed"))
+        await collector.stop()
+
+    with pytest.raises(RuntimeError, match="park failed"):
+        asyncio.run(run_and_stop())
+
+
+def _ur_collection_env(hardware=None, **overrides):
+    """Build a local UR collection env against caller-installed SDK fakes."""
+    from rlinf.envs.real.ur5e import URCollectionEnv
+    from rlinf.robotics import UR5eConfig
+
+    config = {
+        "ee_pose_limit_min": [-0.5, -0.5, 0.0, -np.pi, -np.pi, -np.pi],
+        "ee_pose_limit_max": [0.5, 0.5, 0.8, np.pi, np.pi, np.pi],
+        "reset_ee_pose": [0.4, 0.05, 0.3, 0.0, 0.0, np.pi / 2],
+        "reset_duration": 0.001,
+        "step_frequency": 1000.0,
+        "enable_camera_player": False,
+    }
+    config.update(overrides)
+    hardware = hardware or UR5eConfig(node_rank=0, robot_ip="192.0.2.40")
+    return URCollectionEnv(config, robot_info=_robot_info(hardware))
+
+
+@pytest.fixture
+def ur_collection_env():
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks() as made:
+        env = _ur_collection_env()
+        try:
+            yield env, made
+        finally:
+            env.close()
+
+
+def test_ur_collection_connect_reset_and_zero_action_do_not_command_motion(
+    ur_collection_env,
+):
+    from rlinf.robotics.actions import ActionKind
+
+    env, made = ur_collection_env
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    assert env.action_space.shape == (6,)
+    assert env.action_parts()[0].kind == ActionKind.CARTESIAN_DELTA
+    np.testing.assert_array_equal(env.get_action_scale(), [0.02, 0.1, 1.0])
+
+    first, _ = env.reset()
+    for _ in range(2):
+        observation, reward, terminated, truncated, info = env.step(np.zeros(6))
+
+    assert control.commands == []
+    assert set(first) == {"state"}
+    assert set(first["state"]) == {"tcp_pose"}
+    np.testing.assert_array_equal(
+        first["state"]["tcp_pose"], observation["state"]["tcp_pose"]
+    )
+    assert env.observation_space.contains(observation)
+    assert (reward, terminated, truncated, info) == (0.0, False, False, {})
+    assert env.num_steps == 2
+    env.reset()
+    assert env.num_steps == 0
+    assert control.commands == []
+
+
+@pytest.mark.parametrize(
+    "rotation_action",
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1], [1, -1, 1], [-1, -1, -1]],
+)
+def test_ur_collection_scales_deltas_and_composes_base_frame_rotation(
+    ur_collection_env, rotation_action
+):
+    from scipy.spatial.transform import Rotation
+
+    env, made = ur_collection_env
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    receive.pose[3:] = Rotation.from_euler("xyz", [0.4, 0.2, 0.3]).as_rotvec().tolist()
+    initial = np.asarray(receive.pose)
+    env.step(np.r_[0.5, -0.5, 0.25, rotation_action])
+    np.testing.assert_allclose(env.get_tcp_pose()[:3], initial[:3])
+    assert control.servo_called.wait(1.0)
+    sent = next(args[0] for name, args in control.commands if name == "servoL")
+    np.testing.assert_allclose(sent[:3], initial[:3] + [0.01, -0.01, 0.005], atol=1e-7)
+    expected = (
+        Rotation.from_euler("xyz", np.asarray(rotation_action) * 0.1)
+        * Rotation.from_rotvec(initial[3:])
+    ).as_matrix()
+    np.testing.assert_allclose(
+        Rotation.from_rotvec(sent[3:]).as_matrix(), expected, atol=1e-7
+    )
+
+
+def test_ur_collection_uses_fresh_pose_and_observes_after_control_period(
+    ur_collection_env, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.envs.real.ur5e import base
+
+    env, made = ur_collection_env
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive.pose[0] = 0.41
+    np.testing.assert_allclose(env.get_tcp_pose()[0], 0.41)
+    events = []
+    read_pose = receive.getActualTCPPose
+
+    def measured_pose():
+        events.append("read")
+        return read_pose()
+
+    def wait_for_motion(duration):
+        events.append("wait")
+        receive.pose[0] = 0.411
+
+    monkeypatch.setattr(receive, "getActualTCPPose", measured_pose)
+    monkeypatch.setattr(
+        base, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=wait_for_motion)
+    )
+    observation, *_ = env.step(np.array([0.1, 0, 0, 0, 0, 0]))
+
+    assert control.servo_called.wait(1.0)
+    target = next(args[0] for name, args in control.commands if name == "servoL")
+    np.testing.assert_allclose(target[0], 0.412, atol=1e-7)
+    np.testing.assert_allclose(observation["state"]["tcp_pose"][0], 0.411)
+    assert events == ["read", "wait", "read"]
+
+
+@pytest.mark.parametrize(
+    "start,translation,target",
+    [
+        ([0.499, -0.499, 0.799], [10, -10, 10], [0.5, -0.5, 0.8]),
+        ([0.5001, 0.05, 0.3], [-0.1, 0, 0], [0.4981, 0.05, 0.3]),
+        ([0.5001, 0.05, 0.3], [0.1, 0, 0], [0.5, 0.05, 0.3]),
+        ([0.8, 0.05, 0.3], [-0.1, 0, 0], [0.78, 0.05, 0.3]),
+        ([0.8, 0.05, 0.3], [0.1, 0, 0], [0.78, 0.05, 0.3]),
+    ],
+)
+def test_ur_collection_clips_positions_and_bounds_recovery_steps(
+    ur_collection_env, start, translation, target
+):
+    env, made = ur_collection_env
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive.pose[:3] = start
+    env.step(np.zeros(6))
+    assert control.commands == []
+
+    env.step(np.r_[translation, np.zeros(3)])
+    assert control.servo_called.wait(1.0)
+    sent = next(args[0] for name, args in control.commands if name == "servoL")
+    np.testing.assert_allclose(sent[:3], target, atol=1e-7)
+    assert (
+        np.max(np.abs(np.asarray(sent[:3]) - start))
+        <= env.config.action_scale[0] + 1e-7
+    )
+
+
+@pytest.mark.parametrize(
+    "offset,action_z,target_offset", [(0.04, 0.5, 0.05), (0.4, 0, 0.3)]
+)
+def test_ur_collection_clips_orientation_across_the_pi_boundary(
+    monkeypatch, offset, action_z, target_offset
+):
+    from robot_mocks import mocked_sdks
+    from scipy.spatial.transform import Rotation
+
+    with mocked_sdks() as made:
+        receive_cls = made["rtde_receive"].RTDEReceiveInterface
+        monkeypatch.setattr(
+            receive_cls,
+            "getActualTCPPose",
+            lambda self: [0.4, 0.05, 0.3, 0, 0, -np.pi + offset],
+        )
+        env = _ur_collection_env(
+            reset_ee_pose=[0.4, 0.05, 0.3, 0, 0, np.pi],
+            ee_pose_limit_min=[-0.5, -0.5, 0, -0.1, -0.1, np.pi - 0.05],
+            ee_pose_limit_max=[0.5, 0.5, 0.8, 0.1, 0.1, np.pi + 0.05],
+        )
+        try:
+            env.step(np.array([0.1, 0, 0, 0, 0, action_z]))
+            control = made["rtde_control"].RTDEControlInterface.instances[-1]
+            assert control.servo_called.wait(1.0)
+            target = next(
+                args[0] for name, args in control.commands if name == "servoL"
+            )
+            np.testing.assert_allclose(
+                Rotation.from_rotvec(target[3:]).as_matrix(),
+                Rotation.from_euler("z", np.pi + target_offset).as_matrix(),
+                atol=1e-7,
+            )
+        finally:
+            env.close()
+
+
+@pytest.mark.parametrize("step_ratio", [0.5, 1 - 1e-6, 1.0, 1 + 1e-6])
+def test_ur_collection_rotation_limit_preserves_axis_and_bounds_angle(
+    ur_collection_env, step_ratio
+):
+    from scipy.spatial.transform import Rotation
+
+    env, made = ur_collection_env
+    env.config.reset_ee_pose[3:] = 0
+    env.config.ee_pose_limit_min[3:] = -1.5
+    env.config.ee_pose_limit_max[3:] = [0.32, 0.12, 1.5]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    receive.pose[3:] = Rotation.from_euler("xyz", [0.4, 0.2, 0.3]).as_rotvec().tolist()
+    current = Rotation.from_quat(env.get_tcp_pose()[3:].astype(np.float64))
+    target = Rotation.from_euler("xyz", [0.32, 0.12, 0.3])
+    requested = (target * current.inv()).as_rotvec()
+    angle = np.linalg.norm(requested)
+    env.config.action_scale[1] = angle * step_ratio
+
+    env.step(np.array([0.1, 0, 0, 0, 0, 0]))
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    assert control.servo_called.wait(1.0)
+    sent = next(args[0] for name, args in control.commands if name == "servoL")
+    actual = (Rotation.from_rotvec(sent[3:]) * current.inv()).as_rotvec()
+    actual_angle = np.linalg.norm(actual)
+    assert actual_angle == pytest.approx(
+        min(angle, env.config.action_scale[1]), abs=1e-7
+    )
+    np.testing.assert_allclose(actual / actual_angle, requested / angle, atol=1e-6)
+
+
+def test_ur_collection_stack_uses_relative_actions_and_euler_observations(
+    ur_collection_env,
+):
+    from rlinf.envs.real.wrappers import build_stack
+
+    raw, made = ur_collection_env
+    env = build_stack(raw, {"teleop": "none", "keyboard_reward_wrapper": None})
+    observation, _ = env.reset()
+    np.testing.assert_allclose(observation["state"]["tcp_pose"], np.zeros(6), atol=1e-6)
+    assert env.observation_space.contains(observation)
+
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    env.step(np.array([0.2, 0, 0, 0, 0, 0], dtype=np.float32))
+    assert control.servo_called.wait(1.0)
+    target = next(args[0] for name, args in control.commands if name == "servoL")
+    np.testing.assert_allclose(target[:3], [0.4, 0.054, 0.3], atol=1e-6)
+
+    receive.pose = [0.41, 0.07, 0.3, 0, 0, np.pi / 2 + 0.1]
+    observation, *_ = env.step(np.zeros(6))
+    np.testing.assert_allclose(
+        observation["state"]["tcp_pose"], [0.02, -0.01, 0, 0, 0, 0.1], atol=1e-6
+    )
+    assert env.observation_space.contains(observation)
+
+
+def test_ur_collection_rejects_a_nonscalar_gripper_before_connecting(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import EndEffector, UR5eConfig
+
+    monkeypatch.setattr(EndEffector, "_BACKENDS", EndEffector.backends().copy())
+
+    @EndEffector.register("ur_test_gripper")
+    class Gripper(EndEffector):
+        is_gripper = True
+        action_dim = state_dim = 2
+        control_mode = "continuous"
+
+        def get_state(self):
+            return np.zeros(2)
+
+        def command(self, action):
+            return True
+
+    with mocked_sdks() as made:
+        hardware = UR5eConfig(
+            node_rank=0, robot_ip="192.0.2.40", gripper_type="ur_test_gripper"
+        )
+        with pytest.raises(ValueError, match="scalar"):
+            _ur_collection_env(hardware)
+        assert made["rtde_control"].RTDEControlInterface.instances == []
+        assert made["rtde_receive"].RTDEReceiveInterface.instances == []
+
+
+@pytest.mark.parametrize(
+    "action", [np.zeros(7), np.full(6, np.nan), np.full(6, np.inf)]
+)
+def test_ur_collection_rejects_invalid_actions_without_commanding(
+    ur_collection_env, action
+):
+    env, made = ur_collection_env
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    with pytest.raises(ValueError, match="shape.*finite"):
+        env.step(action)
+    assert control.commands == []
+
+
+def _ur_keyboard_eval(env, monkeypatch, keys):
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.envs.real.wrappers.episode import session
+
+    events = iter(keys)
+    listener = SimpleNamespace(pop_pressed_keys=lambda: next(events))
+    monkeypatch.setattr(session, "KeyboardListener", lambda device: listener)
+    return build_stack(
+        env,
+        {
+            "teleop": "none",
+            "keyboard_reward_wrapper": "eval_control",
+            "auto_reset": True,
+            "wait_for_reset_after_outcome": True,
+        },
+    )
+
+
+@pytest.mark.parametrize("key", ["b", "c"])
+def test_ur_eval_holds_once_at_episode_end(ur_collection_env, monkeypatch, key):
+    raw, _ = ur_collection_env
+    keys = [["a"], ["a"], [], [key], ["a"], ["a"], []]
+    env = _ur_keyboard_eval(raw, monkeypatch, keys)
+    send = Mock(wraps=raw.robot.send_action)
+    monkeypatch.setattr(raw.robot, "send_action", send)
+    step = Mock(wraps=raw.step)
+    monkeypatch.setattr(raw, "step", step)
+    env.reset()
+    step.assert_not_called()
+    action = np.array([0.5, 0, 0, 0, 0, 0], dtype=np.float32)
+    assert not env.step(action)[2]
+    _, _, terminated, _, info = env.step(action)
+    assert terminated
+    assert info["success"] == (key == "c")
+    np.testing.assert_allclose(
+        send.call_args.args[0]["arm"]["tcp_pose"], raw.get_tcp_pose()
+    )
+    # An early A cannot re-arm the remaining actions in this chunk.
+    assert env.step(action)[-1]["eval_event"] is None
+    assert step.call_count == 2
+    assert send.call_count == step.call_count + 1
+    env.reset()
+    assert env.step(action)[-1]["eval_phase"] == "rec"
+
+
+def test_ur_dummy_realworld_env_preserves_raw_pose_and_skips_preview(monkeypatch):
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.ur5e import base
+    from rlinf.robotics import UR5eConfig
+
+    monkeypatch.setattr(
+        base, "VideoPlayer", Mock(side_effect=AssertionError("dummy preview"))
+    )
+    cfg = OmegaConf.load(
+        _ROOT / "examples/embodiment/config/env/realworld_ur5e_collect.yaml"
+    )
+    cfg.no_gripper = True
+    cfg.override_cfg.update(
+        {
+            "is_dummy": True,
+            "enable_camera_player": True,
+            "camera_names": {"CAM": "main"},
+        }
+    )
+    hardware = UR5eConfig(node_rank=0, camera_serials=["CAM"], gripper_type="robotiq")
+    worker = SimpleNamespace(
+        cluster_node_rank=0, rank=0, hardware_infos=[_robot_info(hardware)]
+    )
+    with closing(RealWorldEnv(cfg, 1, 0, 1, worker)) as env:
+        obs, _ = env.reset(seed=123)
+        assert obs["states"].shape == (1, 7)
+        holds = env.get_hold_actions()
+        np.testing.assert_array_equal(holds, np.zeros((1, 6)))
+        assert env.step(holds)[0]["states"].shape == (1, 7)
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_ur_gripper_reset_failure_only_holds_outstanding_target(monkeypatch, moving):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import UR5eConfig
+
+    with mocked_sdks() as made:
+        hardware = UR5eConfig(
+            node_rank=0,
+            robot_ip="192.0.2.40",
+            gripper_type="robotiq",
+            end_effector_config={"port": "/dev/mock-gripper"},
+        )
+        with closing(_ur_collection_env(hardware, open_gripper_on_reset=True)) as env:
+            env.step(np.array([0.5 if moving else 0, 0, 0, 0, 0, 0, -1]))
+            monkeypatch.setattr(
+                env._end_effector,
+                "open",
+                Mock(side_effect=RuntimeError("gripper fault")),
+            )
+            control = made["rtde_control"].RTDEControlInterface.instances[-1]
+            receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+            with pytest.raises(RuntimeError, match="gripper fault"):
+                env.reset()
+            if moving:
+                assert _wait_until(
+                    lambda: control.commands
+                    and np.allclose(control.commands[-1][1][0], receive.pose)
+                )
+            else:
+                assert control.commands == []
+
+
+def test_ur_interrupted_first_reset_target_holds_measured_pose(
+    ur_collection_env, monkeypatch
+):
+    env, made = ur_collection_env
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    env.config.reset_ee_pose[0] += 0.05
+    send = env.robot.send_action
+
+    def interrupt_after_accept(action):
+        send(action)
+        assert control.servo_called.wait(1.0)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(env.robot, "send_action", interrupt_after_accept)
+    with pytest.raises(KeyboardInterrupt):
+        env.reset()
+    assert not np.allclose(control.commands[0][1][0], receive.pose)
+    assert _wait_until(lambda: np.allclose(control.commands[-1][1][0], receive.pose))
+
+
+def test_ur_preview_interrupt_still_disconnects(ur_collection_env, monkeypatch):
+    env, made = ur_collection_env
+    with monkeypatch.context() as patch:
+        patch.setattr(env.camera_player, "stop", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            env.close()
+    assert not made["rtde_control"].RTDEControlInterface.instances[-1].connected
+    assert not made["rtde_receive"].RTDEReceiveInterface.instances[-1].connected
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["zero-action", "reset"])
+def test_ur_collection_holds_measured_pose_once_after_motion(ur_collection_env, reset):
+    env, made = ur_collection_env
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    env.step(np.array([0.5, 0, 0, 0, 0, 0]))
+    assert control.servo_called.wait(1.0)
+    expected = np.asarray(receive.pose)
+
+    if reset:
+        env.reset()
+    else:
+        env.step(np.zeros(6))
+    assert _wait_until(lambda: np.allclose(control.commands[-1][1][0], expected))
+
+    # A later idle step must not publish a second measured-pose hold.
+    receive.pose[0] -= 0.001
+    env.step(np.zeros(6))
+    control.servo_called.clear()
+    assert control.servo_called.wait(1.0)
+    np.testing.assert_allclose(control.commands[-1][1][0], expected, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "reaches_target,start_x", [(True, 0.4), (True, 0.53), (False, 0.4)]
+)
+def test_ur_reset_waits_for_the_configured_tcp_pose(
+    monkeypatch, reaches_target, start_x
+):
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks() as made:
+        control_cls = made["rtde_control"].RTDEControlInterface
+        receive_cls = made["rtde_receive"].RTDEReceiveInterface
+        servo = control_cls.servoL
+
+        def track_target(control, pose, *args):
+            measured = receive_cls.instances[-1].pose
+            assert np.max(np.abs(np.asarray(pose[:3]) - measured[:3])) <= 0.02 + 1e-7
+            result = servo(control, pose, *args)
+            if reaches_target:
+                receive_cls.instances[-1].pose = list(pose)
+            return result
+
+        monkeypatch.setattr(control_cls, "servoL", track_target)
+        env = _ur_collection_env(
+            reset_ee_pose=[0.42, 0.05, 0.3, 0, 0, np.pi / 2],
+            reset_timeout=0.1,
+            reset_position_tolerance=0.001,
+        )
+        receive_cls.instances[-1].pose[0] = start_x
+        try:
+            if reaches_target:
+                observation, _ = env.reset()
+                np.testing.assert_allclose(
+                    observation["state"]["tcp_pose"][:3], [0.42, 0.05, 0.3]
+                )
+                assert env.num_steps == 0
+            else:
+                with pytest.raises(TimeoutError):
+                    env.reset()
+                expected = receive_cls.instances[-1].pose
+                commands = control_cls.instances[-1].commands
+                assert _wait_until(
+                    lambda: commands
+                    and np.allclose(commands[-1][1][0], expected, atol=1e-7),
+                    timeout=1.0,
+                )
+            control = control_cls.instances[-1]
+            assert control.servo_called.is_set()
+        finally:
+            env.close()
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"ee_pose_limit_min": None, "ee_pose_limit_max": None}, "ee_pose_limit"),
+        ({"ee_pose_limit_min": [0] * 6, "ee_pose_limit_max": [0] * 6}, "ee_pose_limit"),
+        ({"ee_pose_limit_max": [1, float("inf"), 1, 1, 1, 1]}, "ee_pose_limit"),
+        ({"reset_ee_pose": None}, "reset_ee_pose"),
+        ({"reset_ee_pose": [0.8, 0.05, 0.3, 0, 0, np.pi / 2]}, "reset_ee_pose"),
+        ({"action_scale": [0.02, 0.1]}, "action_scale"),
+        ({"step_frequency": 0}, "step_frequency"),
+        ({"open_gripper_on_reset": "true"}, "open_gripper_on_reset"),
+    ],
+)
+def test_ur_collection_validates_limits_before_opening_hardware(overrides, match):
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks() as made:
+        with pytest.raises(ValueError, match=match):
+            _ur_collection_env(**overrides)
+        assert made["rtde_control"].RTDEControlInterface.instances == []
+        assert made["rtde_receive"].RTDEReceiveInterface.instances == []
+
+
+def test_ur_eval_starts_with_current_cropped_rgb_frame(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import UR5eConfig
+
+    with mocked_sdks() as made:
+        frame = np.full((48, 64, 3), [5, 17, 31], dtype=np.uint8)
+        sdk = made["pyorbbecsdk"]
+        read_frames = sdk.Pipeline.wait_for_frames
+
+        def frames_with_crop(pipeline, timeout_ms):
+            frames = read_frames(pipeline, timeout_ms)
+            frames.get_color_frame().data = frame.copy()
+            return frames
+
+        monkeypatch.setattr(sdk.Pipeline, "wait_for_frames", frames_with_crop)
+        hardware = UR5eConfig(
+            node_rank=0,
+            robot_ip="192.0.2.40",
+            camera_serials=["MOCK0001"],
+            camera_type="orbbec",
+            camera_resolution=(64, 48),
+        )
+        env = _ur_collection_env(
+            hardware,
+            camera_names={"MOCK0001": "main"},
+            camera_crop_regions={"MOCK0001": [0.25, 0.25, 0.75, 0.75]},
+            image_size=[16, 20],
+        )
+
+        def presses():
+            yield []  # The scene changes while the operator waits to start.
+            frame[12:36, 16:48] = [32, 96, 192]
+            assert _wait_until(lambda: env.observe()["frames"]["main"][0, 0, 0] == 192)
+            yield ["a"]
+
+        with closing(_ur_keyboard_eval(env, monkeypatch, presses())) as wrapped:
+            observation, _ = wrapped.reset()
+            frames = observation["frames"]
+            assert set(frames) == {"main"}
+            assert frames["main"].shape == (16, 20, 3)
+            np.testing.assert_array_equal(
+                frames["main"], np.broadcast_to([192, 96, 32], (16, 20, 3))
+            )
+            assert wrapped.observation_space.contains(observation)
+            assert set(observation) == {"state", "frames"}
+
+
+def test_ur_collection_camera_open_failure_closes_the_arm(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import UR5eConfig
+
+    with mocked_sdks() as made:
+        made["pyorbbecsdk"].fail_start = True
+        monkeypatch.setattr(
+            "rlinf.envs.real.ur5e.base.VideoPlayer.stop",
+            Mock(side_effect=RuntimeError("preview cleanup failed")),
+        )
+        hardware = UR5eConfig(
+            node_rank=0,
+            robot_ip="192.0.2.40",
+            camera_serials=["MOCK0001"],
+            camera_type="orbbec",
+        )
+        with pytest.raises(RuntimeError, match="pipeline start failed"):
+            _ur_collection_env(hardware)
+        control = made["rtde_control"].RTDEControlInterface.instances[-1]
+        receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+        assert not control.connected
+        assert not receive.connected
+
+
+@pytest.mark.parametrize("open_gripper_on_reset", [False, True])
+def test_ur_collection_binary_gripper_buttons_and_reset(
+    open_gripper_on_reset, monkeypatch
+):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import UR5eConfig
+
+    with mocked_sdks() as made:
+        hardware = UR5eConfig(
+            node_rank=0,
+            robot_ip="192.0.2.40",
+            gripper_type="robotiq",
+            gripper_connection="/dev/mock-ur-gripper",
+            end_effector_config={"max_width": 0.085},
+        )
+        env = _ur_collection_env(hardware, open_gripper_on_reset=open_gripper_on_reset)
+        try:
+            initial, _ = env.reset()
+            assert env.action_space.shape == (7,)
+            assert initial["state"]["gripper_position"][0] == pytest.approx(0.085)
+            closed, *_ = env.step(np.array([0, 0, 0, 0, 0, 0, -1]))
+            assert closed["state"]["gripper_position"][0] == pytest.approx(0.0)
+            assert not env.get_gripper_open()
+            idle, *_ = env.step(np.zeros(7))
+            control = made["rtde_control"].RTDEControlInterface.instances[-1]
+            receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+            assert control.commands == []
+            receive.pose[0] -= 0.01
+            servo = control.servoL
+            gripper_at_motion = []
+
+            def track_reset(pose, *args):
+                gripper_at_motion.append(env.get_gripper_open())
+                result = servo(pose, *args)
+                receive.pose = list(pose)
+                return result
+
+            monkeypatch.setattr(control, "servoL", track_reset)
+            reset, _ = env.reset()
+            assert idle["state"]["gripper_position"][0] == pytest.approx(0.0)
+            assert reset["state"]["gripper_position"][0] == pytest.approx(
+                0.085 if open_gripper_on_reset else 0.0
+            )
+            assert env.get_gripper_open() == open_gripper_on_reset
+            assert gripper_at_motion[0] == open_gripper_on_reset
+            opened, *_ = env.step(np.array([0, 0, 0, 0, 0, 0, 1]))
+            assert opened["state"]["gripper_position"][0] == pytest.approx(0.085)
+        finally:
+            env.close()

@@ -15,7 +15,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import os
+import pickle
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
@@ -28,23 +31,36 @@ _PROXY_ENV_VARS = (
     "http_proxy",
     "https_proxy",
     "all_proxy",
+    "grpc_proxy",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    "GRPC_PROXY",
 )
+_NO_PROXIES = {"http": None, "https": None, "all": None}
+
+
+def _b64_payload(obj: Any) -> dict:
+    """Wrap a pickled object as the body of an /rlinf/* control request.
+
+    Mirrors the wire format of the /rlinf/* routes mounted by
+    `rlinf.hybrid_engines.sglang.common.http_routes`.
+    """
+    return {"payload_b64": base64.b64encode(pickle.dumps(obj)).decode()}
 
 
 @contextmanager
 def no_proxy_env() -> Iterator[None]:
-    """Temporarily unset HTTP proxy env vars.
+    """Temporarily unset HTTP and gRPC proxy env vars.
 
-    Removes ``http_proxy`` / ``https_proxy`` / ``all_proxy`` (both cases)
-    from ``os.environ`` for the duration of the block, and restores the
-    original values on exit. Any subprocess spawned inside the block
-    inherits the stripped env, which is useful when the child's HTTP
-    client (e.g. sglang-router's Rust reqwest, or sglang server's
-    tokenizer-manager IPC) would otherwise tunnel intra-cluster traffic
-    through a user-configured proxy.
+    Removes ``http_proxy`` / ``https_proxy`` / ``all_proxy`` / ``grpc_proxy``
+    (both cases) from ``os.environ`` for the duration of the block, and
+    restores the original values on exit. Any subprocess spawned (or env
+    copied) inside the block inherits the stripped env, which is useful when
+    the child's HTTP or gRPC client (e.g. sglang-router's Rust reqwest,
+    sglang server's tokenizer-manager IPC, or PhyAI Gateway's gRPC backend
+    client) would otherwise tunnel intra-cluster traffic through a
+    user-configured proxy.
     """
     saved = {var: os.environ.pop(var, None) for var in _PROXY_ENV_VARS}
     try:
@@ -53,6 +69,29 @@ def no_proxy_env() -> Iterator[None]:
         for var, val in saved.items():
             if val is not None:
                 os.environ[var] = val
+
+
+class HTTPStatusError(RuntimeError):
+    """An error HTTP status (400 or above) from an async POST.
+
+    Carries the status code and body text so callers can branch on them;
+    still a RuntimeError subclass with the same message format the plain
+    raise used, for backward compatibility.
+    """
+
+    def __init__(self, message: str, status: int, body: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+    def __reduce__(self):
+        """Reconstruct with every argument.
+
+        The base class pickle only preserves ``args``, which here holds
+        the message alone, so without this an unpickle would call the
+        constructor with one argument instead of three.
+        """
+        return (type(self), (self.args[0], self.status, self.body))
 
 
 class InferenceHTTPClient:
@@ -85,10 +124,12 @@ class InferenceHTTPClient:
         base_url: str,
         connect_timeout: float = 10.0,
         max_connections: int = 1024 * 16,
+        keepalive_timeout: Optional[float] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
         self.max_connections = max_connections
+        self.keepalive_timeout = keepalive_timeout
         self._session: Optional[aiohttp.ClientSession] = None
 
     # ------------------------------------------------------------------
@@ -96,14 +137,17 @@ class InferenceHTTPClient:
     # ------------------------------------------------------------------
     def generate(
         self,
-        prompt: Optional[str] = None,
-        input_ids: Optional[list[int]] = None,
-        sampling_params: Optional[dict] = None,
-        return_logprob: bool = False,
-    ) -> dict:
+        prompt: Optional[list[str] | str] = None,
+        input_ids: Optional[list[list[int]] | list[int]] = None,
+        sampling_params: Optional[list[dict] | dict] = None,
+        return_logprob: list[bool] | bool = False,
+        image_data: Optional[list] = None,
+    ) -> dict | list:
         return self.post(
             "/generate",
-            self._generate_body(prompt, input_ids, sampling_params, return_logprob),
+            self._generate_body(
+                prompt, input_ids, sampling_params, return_logprob, image_data
+            ),
         )
 
     def chat_completion(
@@ -120,7 +164,7 @@ class InferenceHTTPClient:
             r = requests.get(
                 f"{self.base_url}/health",
                 timeout=5,
-                proxies={"http": None, "https": None},
+                proxies=_NO_PROXIES,
             )
             return r.status_code == 200
         except requests.exceptions.RequestException:
@@ -131,14 +175,17 @@ class InferenceHTTPClient:
     # ------------------------------------------------------------------
     async def async_generate(
         self,
-        prompt: Optional[str] = None,
-        input_ids: Optional[list[int]] = None,
-        sampling_params: Optional[dict] = None,
-        return_logprob: bool = False,
-    ) -> dict:
-        return await self._apost(
+        prompt: Optional[list[str] | str] = None,
+        input_ids: Optional[list[list[int]] | list[int]] = None,
+        sampling_params: Optional[list[dict] | dict] = None,
+        return_logprob: list[bool] | bool = False,
+        image_data: Optional[list] = None,
+    ) -> dict | list:
+        return await self.async_post(
             "/generate",
-            self._generate_body(prompt, input_ids, sampling_params, return_logprob),
+            self._generate_body(
+                prompt, input_ids, sampling_params, return_logprob, image_data
+            ),
         )
 
     async def async_chat_completion(
@@ -148,7 +195,7 @@ class InferenceHTTPClient:
         **kwargs: Any,
     ) -> dict:
         body = {"model": model, "messages": messages, **kwargs}
-        return await self._apost("/v1/chat/completions", body)
+        return await self.async_post("/v1/chat/completions", body)
 
     async def async_health(self) -> bool:
         session = self._get_or_create_session()
@@ -158,8 +205,47 @@ class InferenceHTTPClient:
                 timeout=aiohttp.ClientTimeout(total=5),
             ) as resp:
                 return resp.status == 200
-        except (aiohttp.ClientError, TimeoutError):
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
             return False
+
+    async def async_release_memory_occupation(
+        self, tags: Optional[list[str]] = None
+    ) -> dict:
+        body = {} if tags is None else {"tags": tags}
+        return await self.async_post("/release_memory_occupation", body)
+
+    async def async_resume_memory_occupation(
+        self, tags: Optional[list[str]] = None
+    ) -> dict:
+        body = {} if tags is None else {"tags": tags}
+        return await self.async_post("/resume_memory_occupation", body)
+
+    async def async_run_task_method(self, obj: Any) -> Any:
+        """POST a pickled TaskMethodInput to ``/rlinf/run_task_method``.
+
+        The result is unpickled from the response, so arbitrary Python
+        objects (e.g. a scheduler state dict) come back intact. Callers
+        must only target servers they trust. Control routes are served on
+        loopback control URLs behind PeerWhitelistMiddleware.
+        """
+        resp = await self.async_post("/rlinf/run_task_method", _b64_payload(obj))
+        return pickle.loads(base64.b64decode(resp["payload_b64"]))
+
+    async def async_sync_hf_weight(self, obj: Any = None) -> dict:
+        """Trigger an actor-to-rollout weight sync round via HTTP."""
+        return await self.async_post("/rlinf/sync_hf_weight", _b64_payload(obj))
+
+    async def async_abort_generation(self, obj: Any = None) -> None:
+        """Abort all in-flight generations via HTTP."""
+        await self.async_post("/rlinf/abort_generation", _b64_payload(obj))
+
+    async def async_pause_generation(self, mode: str) -> dict:
+        """Pause generation via sglang's native route (in_place / retract)."""
+        return await self.async_post("/pause_generation", {"mode": mode})
+
+    async def async_continue_generation(self) -> dict:
+        """Continue generation via sglang's native route."""
+        return await self.async_post("/continue_generation", {})
 
     # ------------------------------------------------------------------
     # Session management
@@ -169,11 +255,14 @@ class InferenceHTTPClient:
             # limit         = total in-flight conns across all hosts
             # limit_per_host=0  → no separate per-host ceiling, so `limit` rules
             # enable_cleanup_closed helps reclaim sockets when peers hang up.
-            connector = aiohttp.TCPConnector(
-                limit=self.max_connections,
-                limit_per_host=0,
-                enable_cleanup_closed=True,
-            )
+            connector_kwargs = {
+                "limit": self.max_connections,
+                "limit_per_host": 0,
+                "enable_cleanup_closed": True,
+            }
+            if self.keepalive_timeout is not None:
+                connector_kwargs["keepalive_timeout"] = self.keepalive_timeout
+            connector = aiohttp.TCPConnector(**connector_kwargs)
             self._session = aiohttp.ClientSession(connector=connector)
         return self._session
 
@@ -195,10 +284,11 @@ class InferenceHTTPClient:
     # ------------------------------------------------------------------
     @staticmethod
     def _generate_body(
-        prompt: Optional[str],
-        input_ids: Optional[list[int]],
-        sampling_params: Optional[dict],
-        return_logprob: bool,
+        prompt: Optional[list[str] | str],
+        input_ids: Optional[list[list[int]] | list[int]],
+        sampling_params: Optional[list[dict] | dict],
+        return_logprob: list[bool] | bool,
+        image_data: Optional[list] = None,
     ) -> dict:
         body: dict = {"return_logprob": return_logprob}
         if prompt is not None:
@@ -207,6 +297,8 @@ class InferenceHTTPClient:
             body["input_ids"] = input_ids
         if sampling_params is not None:
             body["sampling_params"] = sampling_params
+        if image_data is not None:
+            body["image_data"] = image_data
         return body
 
     def post(
@@ -215,36 +307,26 @@ class InferenceHTTPClient:
         body: dict,
         *,
         msgpack: bool = False,
+        response_msgpack: bool = False,
         timeout_s: Optional[float] = None,
         max_retries: int = 0,
         retry_backoff_s: float = 0.0,
     ) -> dict:
-        """POST ``body`` to ``path`` and return the decoded response dict.
+        """POST ``body`` to ``path`` and return the decoded response.
 
         JSON by default. With ``msgpack=True`` the body (including torch tensors
-        / numpy arrays) is serialized with the sglang msgpack codec and the
+        / numpy arrays) is serialized with ``rlinf.utils.msgpack_codec`` and the
         response is msgpack-decoded; transient 5xx / connection errors are then
         retried with linear backoff. Proxies are always stripped. Heavy deps
-        (sglang codec, torch, tianshou) are imported lazily so this module stays
-        importable without them.
+        (msgpack, torch, tianshou) are imported lazily so this module stays
+        importable without them. ``response_msgpack=True`` instead sends JSON
+        and decodes a plain msgpack response, as used by diffusion rollout APIs.
         """
         url = f"{self.base_url}{path}"
         retries = max(0, int(max_retries))
         retry_statuses = {500, 502, 503, 504}
         if msgpack:
-            # 0.5.17+: sglang renamed vla/ -> action/; support both for
-            # compatibility with older sglang forks.
-
-            try:
-                from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
-                    pack_msgpack,
-                    unpack_msgpack,
-                )
-            except ImportError:
-                from sglang.multimodal_gen.runtime.entrypoints.vla.protocol import (
-                    pack_msgpack,
-                    unpack_msgpack,
-                )
+            from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
             ct = "application/msgpack"
             request_kwargs = {
@@ -263,9 +345,7 @@ class InferenceHTTPClient:
         for attempt in range(retries + 1):
             is_last = attempt >= retries
             try:
-                resp = requests.post(
-                    url, proxies={"http": None, "https": None}, **request_kwargs
-                )
+                resp = requests.post(url, proxies=_NO_PROXIES, **request_kwargs)
             except requests.exceptions.RequestException as exc:
                 last_error = exc
                 if is_last:
@@ -294,6 +374,12 @@ class InferenceHTTPClient:
                         f"{resp.headers.get('content-type')!r}"
                     )
                 return unpack_msgpack(resp.content)
+            if response_msgpack:
+                import msgspec
+
+                if "msgpack" not in resp.headers.get("content-type", "").lower():
+                    raise RuntimeError("Expected a msgpack rollout response")
+                return msgspec.msgpack.decode(resp.content)
             return resp.json()
 
     @staticmethod
@@ -323,16 +409,105 @@ class InferenceHTTPClient:
             return [InferenceHTTPClient._to_msgpackable(v) for v in value]
         return value
 
-    async def _apost(self, path: str, body: dict) -> dict:
+    async def async_post(
+        self,
+        path: str,
+        body: dict,
+        headers: Optional[dict[str, str]] = None,
+        timeout_s: Optional[float] = None,
+        *,
+        msgpack: bool = False,
+        response_msgpack: bool = False,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.0,
+    ) -> dict:
+        """POST ``body`` with custom headers, optional msgpack codec, and retries.
+
+        Errors propagate: ``HTTPStatusError`` on an HTTP status of 400 or
+        above, with status and body text.
+
+        Args:
+            path: Path appended to the base URL.
+            body: Request body dict.
+            headers: Extra request headers, e.g. a routing key for a router.
+            timeout_s: Total timeout for the request, connect and read
+                included; None waits indefinitely.
+            msgpack: Serialize the request with ``rlinf.utils.msgpack_codec``
+                and decode the msgpack response.
+            response_msgpack: Send JSON and decode a plain msgpack response.
+            max_retries: Number of retries on connection/5xx failures.
+            retry_backoff_s: Linear backoff multiplier between retries.
+
+        Returns:
+            The decoded response payload.
+        """
         session = self._get_or_create_session()
-        async with session.post(
-            f"{self.base_url}{path}",
-            json=body,
-            timeout=aiohttp.ClientTimeout(
-                total=None,
-                sock_connect=self.connect_timeout,
-                sock_read=None,
-            ),
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.json()
+        request_headers = dict(headers or {})
+
+        request_kwargs: dict[str, Any]
+        if msgpack:
+            from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+            ct = "application/msgpack"
+            request_headers.setdefault("Content-Type", ct)
+            request_headers.setdefault("Accept", ct)
+            request_kwargs = {"data": pack_msgpack(self._to_msgpackable(body))}
+        else:
+            request_kwargs = {"json": body}
+
+        retries = max(0, int(max_retries))
+        retry_statuses = {500, 502, 503, 504}
+        timeout = aiohttp.ClientTimeout(
+            total=timeout_s,
+            sock_connect=self.connect_timeout,
+            sock_read=timeout_s,
+        )
+
+        for attempt in range(retries + 1):
+            is_last = attempt >= retries
+            should_retry = False
+            try:
+                async with session.post(
+                    f"{self.base_url}{path}",
+                    headers=request_headers,
+                    timeout=timeout,
+                    **request_kwargs,
+                ) as resp:
+                    if resp.status in retry_statuses and not is_last:
+                        await resp.read()
+                        should_retry = True
+                    else:
+                        # ClientResponseError is not picklable and Ray would hide it
+                        # behind "can't pickle"; raise HTTPStatusError (a RuntimeError
+                        # subclass) with status and body instead.
+                        if resp.status >= 400:
+                            text = await resp.text()
+                            raise HTTPStatusError(
+                                f"POST {path} failed with HTTP {resp.status}: {text[:2000]}",
+                                status=resp.status,
+                                body=text,
+                            )
+                        if msgpack:
+                            content_type = resp.headers.get("content-type", "").lower()
+                            if "msgpack" not in content_type:
+                                raise RuntimeError(
+                                    "expected a msgpack response, got content-type="
+                                    f"{resp.headers.get('content-type')!r}"
+                                )
+                            return unpack_msgpack(await resp.read())
+                        if response_msgpack:
+                            import msgspec
+
+                            content_type = resp.headers.get("content-type", "").lower()
+                            if "msgpack" not in content_type:
+                                raise RuntimeError(
+                                    "Expected a msgpack rollout response"
+                                )
+                            return msgspec.msgpack.decode(await resp.read())
+                        return await resp.json()
+            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
+                if is_last:
+                    raise
+                should_retry = True
+            if should_retry and retry_backoff_s > 0:
+                await asyncio.sleep(retry_backoff_s * float(attempt + 1))

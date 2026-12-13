@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from __future__ import annotations
 
-from sglang.srt.managers.schedule_batch import Req
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import Req
 
 
 @dataclass
@@ -44,7 +47,10 @@ class TaskMethodOutput:
 
 @dataclass
 class SyncHFWeightInput:
-    pass
+    # The rollout's current pause mode during async training, None when not
+    # paused (i.e. the existing synchronous training path). Same values as the
+    # `rollout.pause_mode` config: "in_place" / "retract" / "drain".
+    pause_mode: Optional[str] = None
 
 
 @dataclass
